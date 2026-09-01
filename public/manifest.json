@@ -2,6 +2,7 @@
   "name": "Church Master Pro",
   "short_name": "ChurchMaster",
   "description": "100% offline standalone PWA church administration, registry, and financial ledger platform.",
+  "id": "/",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#020617",
@@ -11,9 +12,33 @@
   "categories": ["utilities", "productivity", "lifestyle"],
   "icons": [
     {
-      "src": "/pwa-icon.jpg",
+      "src": "/pwa-icon-192.jpg",
+      "sizes": "192x192",
+      "type": "image/jpeg",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-icon-192.jpg",
+      "sizes": "192x192",
+      "type": "image/jpeg",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/pwa-icon-512.jpg",
       "sizes": "512x512",
       "type": "image/jpeg",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-icon-512.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/pwa-icon.png",
+      "sizes": "512x512",
+      "type": "image/png",
       "purpose": "any maskable"
     }
   ]

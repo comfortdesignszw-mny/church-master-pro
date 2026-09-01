@@ -119,7 +119,7 @@ export function AppLayout() {
       upcomingEvents.forEach(e => {
         new Notification('Upcoming Event Reminder', {
           body: `${e.name} is starting ${e.time ? 'at ' + e.time : 'soon'}!`,
-          icon: '/src/assets/images/church_master_icon_1781535615677.jpg'
+          icon: '/src/assets/images/church_app_logo_1781529759872.jpg'
         });
       });
 
@@ -142,7 +142,7 @@ export function AppLayout() {
                  localStorage.setItem(bdayKey, 'true');
                  new Notification('Birthday Alert! 🎉', {
                    body: `Today is ${m.fullName}'s birthday! Wish them well!`,
-                   icon: '/src/assets/images/church_master_icon_1781535615677.jpg'
+                   icon: '/src/assets/images/church_app_logo_1781529759872.jpg'
                  });
                }
             }
@@ -315,7 +315,7 @@ export function AppLayout() {
           try {
             const notify = new Notification('Bible Study Reminder 📖', {
               body: 'Have you found time to commit yourself to learning about the word of God? Take a few minutes to read the Word!!',
-              icon: '/src/assets/images/church_master_icon_1781535615677.jpg',
+              icon: '/src/assets/images/church_app_logo_1781529759872.jpg',
               tag: 'daily-bible-reminder'
             });
             
@@ -351,7 +351,7 @@ export function AppLayout() {
           
           <div className="relative inline-flex items-center justify-center w-16 h-16 rounded-full bg-zinc-950 border border-gold-500/25 mb-5 overflow-hidden text-gold-500">
              <img 
-               src={settingsChurch?.logo || "/src/assets/images/church_master_icon_1781535615677.jpg"} 
+               src={settingsChurch?.logo || "/src/assets/images/church_app_logo_1781529759872.jpg"} 
                className="absolute inset-0 w-full h-full object-cover opacity-60"
                alt="Lock Screen Logo"
                referrerPolicy="no-referrer"
@@ -452,7 +452,7 @@ export function AppLayout() {
               />
             ) : (
               <img 
-                src={settingsChurch?.logo || "/src/assets/images/church_master_icon_1781535615677.jpg"} 
+                src={settingsChurch?.logo || "/src/assets/images/church_app_logo_1781529759872.jpg"} 
                 alt="Church logo" 
                 className="w-8 h-8 md:w-10 md:h-10 object-cover rounded-md border border-gold-500/25 shrink-0 shadow-[0_0_12px_rgba(251,191,36,0.2)] hidden sm:block"
                 referrerPolicy="no-referrer"

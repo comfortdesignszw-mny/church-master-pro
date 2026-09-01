@@ -4,7 +4,10 @@ const CORE_SHELL_ASSETS = [
   "/",
   "/index.html",
   "/manifest.json",
-  "/pwa-icon.jpg"
+  "/pwa-icon.jpg",
+  "/pwa-icon-192.jpg",
+  "/pwa-icon-512.jpg",
+  "/pwa-icon.png"
 ];
 
 // Installation: Pre-cache essential app shell immediately and activate immediately
