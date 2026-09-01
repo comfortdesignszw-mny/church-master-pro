@@ -3,30 +3,6 @@ import react from '@vitejs/plugin-react';
 import path from 'path';
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
-import fs from 'fs';
-
-// Setup static public assets copy for PWA icons dynamically on system initialization
-try {
-  const publicDir = path.resolve(__dirname, './public');
-  if (!fs.existsSync(publicDir)) {
-    fs.mkdirSync(publicDir, { recursive: true });
-  }
-  const logoSrcDir = path.resolve(__dirname, './src/assets/images');
-  if (fs.existsSync(logoSrcDir)) {
-    const files = fs.readdirSync(logoSrcDir);
-    // Find the latest generated church app logo image
-    const logos = files.filter(f => f.startsWith('church_master_icon_') && f.endsWith('.jpg'));
-    if (logos.length > 0) {
-      // Sort to get the newest file
-      logos.sort();
-      const latestLogo = logos[logos.length - 1];
-      const srcPath = path.join(logoSrcDir, latestLogo);
-      fs.copyFileSync(srcPath, path.join(publicDir, 'pwa-icon.jpg'));
-    }
-  }
-} catch (e) {
-  console.warn("PWA icon copier warning:", e);
-}
 
 export default defineConfig(() => {
   return {
@@ -35,26 +11,70 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
+        includeAssets: [
+          'favicon.ico',
+          'favicon-32x32.png',
+          'favicon-16x16.png',
+          'favicon.png',
+          'apple-touch-icon.png',
+          'apple-touch-icon-180x180.png',
+          'pwa-192x192.png',
+          'pwa-512x512.png',
+          'maskable-icon-192x192.png',
+          'maskable-icon-512x512.png',
+          'pwa-icon.png'
+        ],
         devOptions: {
           enabled: process.env.DISABLE_HMR !== 'true'
         },
         manifest: {
           name: 'Church Master Pro',
-          short_name: 'Church Master',
-          description: 'Apostolic Faith Church Management System',
+          short_name: 'ChurchMaster',
+          description: '100% offline standalone PWA church administration, registry, and financial ledger platform.',
           theme_color: '#020617',
           background_color: '#020617',
           display: 'standalone',
+          orientation: 'portrait-primary',
+          id: '/',
+          start_url: '/',
+          scope: '/',
+          categories: ['utilities', 'productivity', 'lifestyle'],
           icons: [
             {
-              src: 'pwa-icon.jpg',
+              src: '/pwa-192x192.png',
               sizes: '192x192',
-              type: 'image/jpeg'
+              type: 'image/png',
+              purpose: 'any'
             },
             {
-              src: 'pwa-icon.jpg',
+              src: '/maskable-icon-192x192.png',
+              sizes: '192x192',
+              type: 'image/png',
+              purpose: 'maskable'
+            },
+            {
+              src: '/pwa-512x512.png',
               sizes: '512x512',
-              type: 'image/jpeg'
+              type: 'image/png',
+              purpose: 'any'
+            },
+            {
+              src: '/maskable-icon-512x512.png',
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'maskable'
+            },
+            {
+              src: '/pwa-icon.png',
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'any maskable'
+            },
+            {
+              src: '/apple-touch-icon.png',
+              sizes: '180x180',
+              type: 'image/png',
+              purpose: 'any'
             }
           ]
         },
