@@ -36,7 +36,7 @@ export function Sidebar({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen: (op
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3 w-full">
               <img 
-                src={churchSettings?.logo || "/src/assets/images/church_app_logo_1781529759872.jpg"} 
+                src={churchSettings?.logo || "/church-logo.png"} 
                 className="w-8 h-8 md:w-10 md:h-10 object-cover rounded-lg shrink-0 border border-gold-500/25 shadow-[0_0_15px_rgba(251,191,36,0.2)]" 
                 alt="Church Emblem" 
                 referrerPolicy="no-referrer"

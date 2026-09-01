@@ -1,5 +1,5 @@
 // 100% Offline Standalone PWA Service Worker for Church Master Pro
-const CACHE_NAME = "church-master-v2026.3";
+const CACHE_NAME = "church-master-v2026.4";
 const CORE_SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -10,14 +10,14 @@ const CORE_SHELL_ASSETS = [
   "/favicon.png",
   "/apple-touch-icon.png",
   "/apple-touch-icon-180x180.png",
+  "/church-logo.png",
   "/pwa-192x192.png",
   "/pwa-512x512.png",
   "/maskable-icon-192x192.png",
   "/maskable-icon-512x512.png",
   "/pwa-icon.png",
   "/pwa-icon-192.png",
-  "/pwa-icon-512.png",
-  "/pwa-icon.jpg"
+  "/pwa-icon-512.png"
 ];
 
 // Installation: Pre-cache essential app shell immediately and activate immediately
