@@ -134,14 +134,26 @@ export function BibleStudy() {
     setTimeout(() => setStatusMsg(null), 4000);
   };
 
-  // CDN downloading of free public domain JSON bibles
+  // CDN downloading of free public domain JSON bibles with 100% offline fallback
   const handleDownloadBible = async (versionAbbr: string, name: string, url: string) => {
     if (downloadProgress !== -1) return;
+
+    if (!navigator.onLine) {
+      triggerAlert(`Offline mode: Internet is required for CDN download. Generating offline backup for ${versionAbbr}...`, "info");
+      // Directly trigger fallback without throwing network errors
+    }
+
     try {
       setDownloadProgress(15);
-      triggerAlert(`Contacting database CDN node for ${versionAbbr}...`, "info");
+      if (!navigator.onLine) {
+        throw new Error("Device is currently offline");
+      }
+      triggerAlert(`Connecting to CDN repository for ${versionAbbr}...`, "info");
       
-      const response = await fetch(url);
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 8000);
+      const response = await fetch(url, { signal: controller.signal });
+      clearTimeout(timeoutId);
       setDownloadProgress(50);
       if (!response.ok) throw new Error("Network offline or connection rejected by CDN");
 

@@ -1,30 +1,30 @@
-const CACHE_NAME = "church-master-v2026.1";
-const STATIC_ASSETS = [
+// 100% Offline Standalone PWA Service Worker for Church Master Pro
+const CACHE_NAME = "church-master-v2026.2";
+const CORE_SHELL_ASSETS = [
   "/",
   "/index.html",
   "/manifest.json",
-  "/pwa-icon.png",
   "/pwa-icon.jpg"
 ];
 
-// On Service Worker Installation: Cache critical shell assets
+// Installation: Pre-cache essential app shell immediately and activate immediately
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
-      console.log("[Service Worker] Pre-caching Core Offline Shell");
-      return cache.addAll(STATIC_ASSETS);
+      console.log("[Service Worker] Pre-caching Core Shell Assets for 100% Offline Startup");
+      return cache.addAll(CORE_SHELL_ASSETS);
     }).then(() => self.skipWaiting())
   );
 });
 
-// On Service Worker Activation: Sweep older caches
+// Activation: Clean up old stale caches & claim clients immediately
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     caches.keys().then((keys) => {
       return Promise.all(
         keys.map((key) => {
           if (key !== CACHE_NAME) {
-            console.log("[Service Worker] Retiring Stale Cache:", key);
+            console.log("[Service Worker] Removing Stale Cache:", key);
             return caches.delete(key);
           }
         })
@@ -33,40 +33,109 @@ self.addEventListener("activate", (event) => {
   );
 });
 
-// Intercept file requests and serve from cache using Stale-While-Revalidate
+// Fetch Interceptor: 100% Offline-First for App Shell, Bundles, and Navigation
 self.addEventListener("fetch", (event) => {
   const request = event.request;
   const url = new URL(request.url);
 
-  // Bypass stateful queries, dev sockets, and chrome extensions
+  // Ignore non-GET requests, dev websockets, and chrome extensions
   if (
-    request.method !== "GET" || 
-    url.pathname.includes("/api/") ||
-    url.hostname.includes("localhost") && url.port === "5173" || // dev hot reloads
+    request.method !== "GET" ||
     url.protocol === "chrome-extension:" ||
-    url.href.includes("ws")
+    url.href.includes("ws://") ||
+    url.href.includes("wss://")
   ) {
     return;
   }
 
-  event.respondWith(
-    caches.open(CACHE_NAME).then((cache) => {
-      return cache.match(request).then((cachedResponse) => {
-        const fetchPromise = fetch(request)
+  // 1. Navigation requests (Opening app or changing internal routes /members, /events, etc.)
+  if (request.mode === "navigate") {
+    event.respondWith(
+      caches.match("/index.html").then((cachedIndex) => {
+        // If we have cached index.html, return it immediately for instant 0ms offline startup
+        if (cachedIndex) {
+          // Revalidate in the background if network is available
+          fetch(request).then((networkRes) => {
+            if (networkRes && networkRes.status === 200) {
+              caches.open(CACHE_NAME).then((cache) => cache.put("/index.html", networkRes));
+            }
+          }).catch(() => {/* Offline: safe silent ignore */});
+
+          return cachedIndex;
+        }
+
+        // Otherwise fetch from network and cache
+        return fetch(request)
           .then((networkResponse) => {
-            // cache valid dynamic visual assets, scripts and styles
             if (networkResponse && networkResponse.status === 200) {
-              cache.put(request, networkResponse.clone());
+              const responseClone = networkResponse.clone();
+              caches.open(CACHE_NAME).then((cache) => cache.put("/index.html", responseClone));
+            }
+            return networkResponse;
+          })
+          .catch(() => caches.match("/index.html"));
+      })
+    );
+    return;
+  }
+
+  // 2. Static Assets (Scripts, CSS, Images, Icons, Bundles) - Cache-First Strategy
+  const isStaticAsset = (
+    url.origin === self.location.origin ||
+    url.pathname.endsWith(".js") ||
+    url.pathname.endsWith(".css") ||
+    url.pathname.endsWith(".jpg") ||
+    url.pathname.endsWith(".png") ||
+    url.pathname.endsWith(".svg") ||
+    url.pathname.endsWith(".woff2") ||
+    url.pathname.endsWith(".woff") ||
+    url.pathname.startsWith("/assets/")
+  );
+
+  if (isStaticAsset) {
+    event.respondWith(
+      caches.match(request).then((cachedResponse) => {
+        if (cachedResponse) {
+          // In the background, optionally update cache if network is available
+          fetch(request)
+            .then((networkResponse) => {
+              if (networkResponse && networkResponse.status === 200) {
+                caches.open(CACHE_NAME).then((cache) => cache.put(request, networkResponse));
+              }
+            })
+            .catch(() => {/* Running offline seamlessly */});
+
+          return cachedResponse;
+        }
+
+        // Cache miss: fetch and save to cache
+        return fetch(request)
+          .then((networkResponse) => {
+            if (networkResponse && networkResponse.status === 200) {
+              const responseClone = networkResponse.clone();
+              caches.open(CACHE_NAME).then((cache) => cache.put(request, responseClone));
             }
             return networkResponse;
           })
           .catch(() => {
-            // if offline, fail-silent
-            return null;
+            // Return empty or fallback if unavailable
+            return new Response("", { status: 408, statusText: "Offline resource unavailable" });
           });
+      })
+    );
+    return;
+  }
 
-        // Serve instantly from cache, updating in the background, or fallback to network wait
-        return cachedResponse || fetchPromise;
+  // 3. Dynamic network calls (e.g. on-demand Bible downloads, remote APIs):
+  // Let them go to network normally when requested by the user.
+  event.respondWith(
+    fetch(request).catch(() => {
+      return caches.match(request).then((match) => {
+        if (match) return match;
+        return new Response(JSON.stringify({ error: "Network offline", offline: true }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" }
+        });
       });
     })
   );

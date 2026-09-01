@@ -21,7 +21,7 @@ export function Dashboard() {
 
   const [activeEventSlide, setActiveEventSlide] = React.useState(0);
 
-  // Verse of the Day Pre-sets (guaranteed Genesis 1 & John 1 starter seeds)
+  // Verse of the Day Pre-sets (guaranteed 100% offline loaded from local storage / memory)
   const versesList = React.useMemo(() => [
     { book: "John", chapter: 1, verse: 1, text: "In the beginning was the Word, and the Word was with God, and the Word was God.", ref: "John 1:1" },
     { book: "John", chapter: 1, verse: 4, text: "In him was life; and the life was the light of men.", ref: "John 1:4" },
@@ -31,42 +31,64 @@ export function Dashboard() {
     { book: "Genesis", chapter: 1, verse: 3, text: "And God said, Let there be light: and there was light.", ref: "Genesis 1:3" },
     { book: "Genesis", chapter: 1, verse: 4, text: "And God saw the light, that it was good: and God divided the light from the darkness.", ref: "Genesis 1:4" },
     { book: "Genesis", chapter: 1, verse: 12, text: "And the earth brought forth grass, and herb yielding seed after his kind, and the tree yielding fruit, whose seed was in itself...", ref: "Genesis 1:12" },
+    { book: "Psalms", chapter: 23, verse: 1, text: "The Lord is my shepherd; I shall not want. He maketh me to lie down in green pastures.", ref: "Psalms 23:1" },
+    { book: "Romans", chapter: 12, verse: 2, text: "And be not conformed to this world: but be ye transformed by the renewing of your mind.", ref: "Romans 12:2" },
     { book: "John", chapter: 1, verse: 9, text: "That was the true Light, which lighteth every man that cometh into the world.", ref: "John 1:9" },
     { book: "John", chapter: 1, verse: 3, text: "All things were made by him; and without him was not any thing made that was made.", ref: "John 1:3" }
   ], []);
 
-  const activeVerse = React.useMemo(() => {
+  // Zero HTTP handshake startup - reads strictly from local memory and localStorage
+  const [activeVerse, setActiveVerse] = React.useState(() => {
+    try {
+      const saved = localStorage.getItem("church_master_daily_verse");
+      if (saved) return JSON.parse(saved);
+    } catch {
+      // safe fallback
+    }
     const today = new Date();
     const dayStr = today.getDate();
     return versesList[dayStr % versesList.length];
-  }, [versesList]);
+  });
 
-  const [onlineVerse, setOnlineVerse] = React.useState<any>(null);
+  const [isFetchingOnlineVerse, setIsFetchingOnlineVerse] = React.useState(false);
+  const [onlineVerseStatus, setOnlineVerseStatus] = React.useState<string>("");
 
-  React.useEffect(() => {
-    fetch("https://labs.bible.org/api/?passage=votd&type=json")
-      .then(r => {
-        if (!r.ok) throw new Error();
-        return r.json();
-      })
-      .then(data => {
-        if (data && data[0]) {
-          const item = data[0];
-          setOnlineVerse({
-            book: item.bookname,
-            chapter: Number(item.chapter),
-            verse: Number(item.verse),
-            text: item.text,
-            ref: `${item.bookname} ${item.chapter}:${item.verse}`
-          });
-        }
-      })
-      .catch(() => {
-        // Fallback silently to offline-first seed list
-      });
-  }, []);
+  const handleFetchOnlineVerse = async () => {
+    if (!navigator.onLine) {
+      setOnlineVerseStatus("Offline: Internet connection required for online verse API");
+      setTimeout(() => setOnlineVerseStatus(""), 4000);
+      return;
+    }
 
-  const displayVerse = onlineVerse || activeVerse;
+    setIsFetchingOnlineVerse(true);
+    setOnlineVerseStatus("Requesting online verse...");
+    try {
+      const res = await fetch("https://labs.bible.org/api/?passage=votd&type=json");
+      if (!res.ok) throw new Error("Server responded with error");
+      const data = await res.json();
+      if (data && data[0]) {
+        const item = data[0];
+        const newVerse = {
+          book: item.bookname,
+          chapter: Number(item.chapter) || 1,
+          verse: Number(item.verse) || 1,
+          text: item.text,
+          ref: `${item.bookname} ${item.chapter}:${item.verse}`
+        };
+        setActiveVerse(newVerse);
+        localStorage.setItem("church_master_daily_verse", JSON.stringify(newVerse));
+        setOnlineVerseStatus("Online verse updated & saved locally!");
+        setTimeout(() => setOnlineVerseStatus(""), 3500);
+      }
+    } catch (err: any) {
+      setOnlineVerseStatus("Remote fetch failed. Continuing with local scriptures.");
+      setTimeout(() => setOnlineVerseStatus(""), 3500);
+    } finally {
+      setIsFetchingOnlineVerse(false);
+    }
+  };
+
+  const displayVerse = activeVerse;
 
   const totalIncome = transactions.filter(t => t.type === 'income').reduce((sum, t) => sum + t.amount, 0);
   const totalExpense = transactions.filter(t => t.type === 'expense').reduce((sum, t) => sum + t.amount, 0);
@@ -259,10 +281,25 @@ export function Dashboard() {
             <div className="absolute top-0 right-0 p-3 opacity-15 group-hover:opacity-30 transition duration-300">
                <BookOpen className="w-20 h-20 text-gold-500/30 rotate-12" />
             </div>
-            <div className="flex items-center gap-2 mb-3">
-              <Sparkles className="w-4 h-4 text-gold-500 animate-pulse" />
-              <h3 className="text-xs font-black uppercase tracking-widest text-gold-500">Verse of the Day</h3>
+            <div className="flex items-center justify-between gap-2 mb-3">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-gold-500 animate-pulse" />
+                <h3 className="text-xs font-black uppercase tracking-widest text-gold-500">Verse of the Day</h3>
+              </div>
+              <button
+                onClick={handleFetchOnlineVerse}
+                disabled={isFetchingOnlineVerse}
+                title="Fetch updated verse from online API (requires internet)"
+                className="text-[9px] px-2 py-0.5 rounded bg-midnight-800 hover:bg-midnight-700 text-slate-400 hover:text-white border border-midnight-700 font-mono transition flex items-center gap-1 cursor-pointer disabled:opacity-50"
+              >
+                {isFetchingOnlineVerse ? "Syncing..." : "Online Sync"}
+              </button>
             </div>
+            {onlineVerseStatus && (
+              <div className="mb-2 px-2 py-1 text-[10px] rounded bg-midnight-850/80 border border-midnight-700 text-gold-400 font-mono">
+                {onlineVerseStatus}
+              </div>
+            )}
             <p className="text-slate-200 text-xs md:text-sm font-medium italic leading-relaxed text-left relative z-10">
               "{displayVerse.text}"
             </p>
