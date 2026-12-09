@@ -1,0 +1,1347 @@
+// Runtime-agnostic multi-tenant Cloudflare D1 / SQLite API engine
+// Compatible with both Cloudflare Pages Functions / Workers (env.DB) and Node.js Express (node:sqlite / D1 REST API)
+
+export type UserRole = 'admin' | 'secretary' | 'accountant' | 'standard';
+
+export type SyncTableName =
+  | 'members'
+  | 'events'
+  | 'transactions'
+  | 'settings_church'
+  | 'bible_interactions'
+  | 'study_notes'
+  | 'study_topics'
+  | 'reading_progress';
+
+export interface D1PreparedStatementLike {
+  bind(...values: unknown[]): D1PreparedStatementLike;
+  first<T = Record<string, unknown>>(colName?: string): Promise<T | null>;
+  all<T = Record<string, unknown>>(): Promise<{ results: T[] }>;
+  run(): Promise<{ success: boolean; meta?: Record<string, unknown> }>;
+}
+
+export interface D1DatabaseLike {
+  prepare(query: string): D1PreparedStatementLike;
+}
+
+export interface ServerRuntimeContext {
+  db: D1DatabaseLike;
+  engine: 'cloudflare-d1' | 'cloudflare-d1-http' | 'sqlite-local';
+  sessionSecret?: string;
+}
+
+export interface AuthSessionClaims {
+  userId: string;
+  tenantId: string;
+  username: string;
+  fullName: string;
+  role: UserRole;
+  exp: number;
+}
+
+const VALID_ROLES: ReadonlySet<string> = new Set(['admin', 'secretary', 'accountant', 'standard']);
+
+// In-memory random fallback secret (per-process) if SESSION_SECRET env var is not configured
+let inMemoryFallbackSecret: string | null = null;
+function getSigningSecret(provided?: string): string {
+  if (provided && provided.trim().length >= 16) {
+    return provided.trim();
+  }
+  if (!inMemoryFallbackSecret) {
+    const bytes = new Uint8Array(32);
+    crypto.getRandomValues(bytes);
+    inMemoryFallbackSecret = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  }
+  return inMemoryFallbackSecret;
+}
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function toBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function fromBase64Url(str: string): Uint8Array {
+  const padded = str.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((str.length + 3) % 4);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function fromHex(hex: string): Uint8Array {
+  const clean = hex.trim();
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function constantTimeEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+async function hashPin(pin: string): Promise<string> {
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(pin),
+    { name: 'PBKDF2' },
+    false,
+    ['deriveBits']
+  );
+  const derivedBits = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt,
+      iterations: 100000,
+      hash: 'SHA-256'
+    },
+    keyMaterial,
+    256
+  );
+  return `${toHex(salt)}:${toHex(new Uint8Array(derivedBits))}`;
+}
+
+async function verifyPinHash(pin: string, stored: string): Promise<boolean> {
+  const parts = stored.split(':');
+  if (parts.length !== 2) return false;
+  const [saltHex, hashHex] = parts;
+  if (!saltHex || !hashHex) return false;
+  try {
+    const salt = fromHex(saltHex);
+    const expected = fromHex(hashHex);
+    const keyMaterial = await crypto.subtle.importKey(
+      'raw',
+      encoder.encode(pin),
+      { name: 'PBKDF2' },
+      false,
+      ['deriveBits']
+    );
+    const derivedBits = await crypto.subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        salt: salt as BufferSource,
+        iterations: 100000,
+        hash: 'SHA-256'
+      },
+      keyMaterial,
+      256
+    );
+    return constantTimeEqual(new Uint8Array(derivedBits), expected);
+  } catch {
+    return false;
+  }
+}
+
+async function signSessionToken(claims: AuthSessionClaims, secret: string): Promise<string> {
+  const payload = toBase64Url(encoder.encode(JSON.stringify(claims)));
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, encoder.encode(payload));
+  return `${payload}.${toBase64Url(new Uint8Array(sig))}`;
+}
+
+async function verifySessionToken(token: string, secret: string): Promise<AuthSessionClaims | null> {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sigB64] = parts;
+  if (!payload || !sigB64) return null;
+
+  try {
+    const key = await crypto.subtle.importKey(
+      'raw',
+      encoder.encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+    const expectedSig = new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode(payload)));
+    const actualSig = fromBase64Url(sigB64);
+    if (!constantTimeEqual(expectedSig, actualSig)) {
+      return null;
+    }
+    const claims = JSON.parse(decoder.decode(fromBase64Url(payload))) as AuthSessionClaims;
+    if (!claims || typeof claims.exp !== 'number' || Date.now() > claims.exp) {
+      return null;
+    }
+    return claims;
+  } catch {
+    return null;
+  }
+}
+
+export function canMutateTable(role: UserRole, table: SyncTableName): boolean {
+  if (role === 'admin') return true;
+  if (role === 'secretary') {
+    return table !== 'transactions';
+  }
+  if (role === 'accountant') {
+    return table === 'transactions';
+  }
+  return false; // 'standard' is strictly read-only across the platform
+}
+
+function jsonResponse(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store'
+    }
+  });
+}
+
+function generateTenantId(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = new Uint8Array(6);
+  crypto.getRandomValues(bytes);
+  let code = '';
+  for (let i = 0; i < 6; i++) {
+    code += alphabet[bytes[i] % alphabet.length];
+  }
+  return `CMP-${code}`;
+}
+
+function normalizeTenantIdInput(raw: string): string {
+  return raw.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+}
+
+function validateUsername(raw: string): string | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (!/^[a-z0-9._-]{3,32}$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function validatePin(raw: string): string | null {
+  const trimmed = String(raw || '').trim();
+  if (!/^\d{4}$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS tenants (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    branch TEXT DEFAULT '',
+    district TEXT DEFAULT '',
+    province TEXT DEFAULT '',
+    phone TEXT DEFAULT '',
+    address TEXT DEFAULT '',
+    email TEXT DEFAULT '',
+    venue TEXT DEFAULT '',
+    logo TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    full_name TEXT NOT NULL,
+    username TEXT NOT NULL,
+    pin_hash TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('admin', 'secretary', 'accountant', 'standard')),
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(tenant_id, username)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_users_tenant ON users(tenant_id)`,
+  `CREATE TABLE IF NOT EXISTS members (
+    sync_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    full_name TEXT NOT NULL,
+    position TEXT DEFAULT '',
+    gender TEXT DEFAULT 'Male',
+    member_group TEXT DEFAULT 'Adult',
+    phone TEXT DEFAULT '',
+    email TEXT DEFAULT '',
+    address TEXT DEFAULT '',
+    dob TEXT DEFAULT '',
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT DEFAULT NULL,
+    PRIMARY KEY (tenant_id, sync_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_members_tenant_updated ON members(tenant_id, updated_at)`,
+  `CREATE TABLE IF NOT EXISTS events (
+    sync_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    venue TEXT DEFAULT '',
+    date TEXT DEFAULT '',
+    end_date TEXT DEFAULT '',
+    time TEXT DEFAULT '',
+    expected_contribution REAL NOT NULL DEFAULT 0,
+    reminder_set INTEGER NOT NULL DEFAULT 0,
+    rsvps_json TEXT DEFAULT '{}',
+    category TEXT DEFAULT 'Service',
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT DEFAULT NULL,
+    PRIMARY KEY (tenant_id, sync_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_events_tenant_updated ON events(tenant_id, updated_at)`,
+  `CREATE TABLE IF NOT EXISTS transactions (
+    sync_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    type TEXT NOT NULL CHECK(type IN ('income', 'expense')),
+    category TEXT NOT NULL,
+    amount REAL NOT NULL DEFAULT 0,
+    event_sync_id TEXT DEFAULT NULL,
+    member_sync_id TEXT DEFAULT NULL,
+    date TEXT NOT NULL,
+    notes TEXT DEFAULT '',
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT DEFAULT NULL,
+    PRIMARY KEY (tenant_id, sync_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_transactions_tenant_updated ON transactions(tenant_id, updated_at)`,
+  `CREATE TABLE IF NOT EXISTS settings_church (
+    sync_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    name TEXT DEFAULT '',
+    logo TEXT DEFAULT '',
+    branch TEXT DEFAULT '',
+    district TEXT DEFAULT '',
+    province TEXT DEFAULT '',
+    phone TEXT DEFAULT '',
+    address TEXT DEFAULT '',
+    email TEXT DEFAULT '',
+    venue TEXT DEFAULT '',
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT DEFAULT NULL,
+    PRIMARY KEY (tenant_id, sync_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_settings_church_tenant_updated ON settings_church(tenant_id, updated_at)`,
+  `CREATE TABLE IF NOT EXISTS bible_interactions (
+    sync_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    version TEXT NOT NULL,
+    book TEXT NOT NULL,
+    chapter INTEGER NOT NULL,
+    verse INTEGER NOT NULL,
+    type TEXT NOT NULL,
+    color TEXT DEFAULT '',
+    notes TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT DEFAULT NULL,
+    PRIMARY KEY (tenant_id, sync_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_bible_interactions_tenant_updated ON bible_interactions(tenant_id, updated_at)`,
+  `CREATE TABLE IF NOT EXISTS study_notes (
+    sync_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    raw_content TEXT DEFAULT '',
+    html_content TEXT DEFAULT '',
+    linked_verses_json TEXT DEFAULT '[]',
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT DEFAULT NULL,
+    PRIMARY KEY (tenant_id, sync_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_study_notes_tenant_updated ON study_notes(tenant_id, updated_at)`,
+  `CREATE TABLE IF NOT EXISTS study_topics (
+    sync_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT DEFAULT '',
+    category TEXT DEFAULT '',
+    verses_json TEXT DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT DEFAULT NULL,
+    PRIMARY KEY (tenant_id, sync_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_study_topics_tenant_updated ON study_topics(tenant_id, updated_at)`,
+  `CREATE TABLE IF NOT EXISTS reading_progress (
+    sync_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    group_name TEXT NOT NULL,
+    topic_sync_id TEXT NOT NULL,
+    completed_verses_json TEXT DEFAULT '[]',
+    progress_percent INTEGER NOT NULL DEFAULT 0,
+    last_updated TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT DEFAULT NULL,
+    PRIMARY KEY (tenant_id, sync_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_reading_progress_tenant_updated ON reading_progress(tenant_id, updated_at)`
+];
+
+let schemaInitialized = false;
+export async function ensureSchema(db: D1DatabaseLike): Promise<void> {
+  if (schemaInitialized) return;
+  for (const sql of SCHEMA_STATEMENTS) {
+    await db.prepare(sql).run();
+  }
+  schemaInitialized = true;
+}
+
+async function authenticateRequest(
+  request: Request,
+  ctx: ServerRuntimeContext
+): Promise<{ claims: AuthSessionClaims; dbUser: Record<string, unknown>; dbTenant: Record<string, unknown> } | null> {
+  const authHeader = request.headers.get('Authorization') || '';
+  if (!authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token) return null;
+
+  const secret = getSigningSecret(ctx.sessionSecret);
+  const claims = await verifySessionToken(token, secret);
+  if (!claims) return null;
+
+  const dbUser = await ctx.db
+    .prepare('SELECT id, tenant_id, full_name, username, role, is_active, created_at FROM users WHERE id = ? AND tenant_id = ?')
+    .bind(claims.userId, claims.tenantId)
+    .first<Record<string, unknown>>();
+
+  if (!dbUser || Number(dbUser.is_active) !== 1) return null;
+
+  const dbTenant = await ctx.db
+    .prepare('SELECT id, name, branch, district, province, phone, address, email, venue, logo, created_at, updated_at FROM tenants WHERE id = ?')
+    .bind(claims.tenantId)
+    .first<Record<string, unknown>>();
+
+  if (!dbTenant) return null;
+
+  // Always trust live role from database
+  claims.role = String(dbUser.role) as UserRole;
+  return { claims, dbUser, dbTenant };
+}
+
+function formatPublicUser(row: Record<string, unknown>) {
+  return {
+    id: String(row.id),
+    tenantId: String(row.tenant_id),
+    fullName: String(row.full_name),
+    username: String(row.username),
+    role: String(row.role) as UserRole,
+    isActive: Number(row.is_active) === 1,
+    createdAt: String(row.created_at || '')
+  };
+}
+
+function formatTenant(row: Record<string, unknown>) {
+  return {
+    id: String(row.id),
+    name: String(row.name || ''),
+    branch: String(row.branch || ''),
+    district: String(row.district || ''),
+    province: String(row.province || ''),
+    phone: String(row.phone || ''),
+    address: String(row.address || ''),
+    email: String(row.email || ''),
+    venue: String(row.venue || ''),
+    logo: String(row.logo || ''),
+    createdAt: String(row.created_at || ''),
+    updatedAt: String(row.updated_at || '')
+  };
+}
+
+async function readJsonBody(request: Request): Promise<Record<string, unknown> | null> {
+  try {
+    const parsed = await request.json();
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+export async function handleApiRequest(request: Request, ctx: ServerRuntimeContext): Promise<Response> {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const method = request.method.toUpperCase();
+
+  try {
+    await ensureSchema(ctx.db);
+
+    // 1. Health Check
+    if (path === '/api/health' && method === 'GET') {
+      return jsonResponse({
+        ok: true,
+        engine: ctx.engine,
+        databaseName: 'church-master-pro',
+        databaseId: '14261a7e-4fab-4853-8dc9-68708d34ce18',
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    // 2. Create New Church Workspace (First User = Admin)
+    if (path === '/api/auth/create-workspace' && method === 'POST') {
+      const body = await readJsonBody(request);
+      if (!body) return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+
+      const churchName = String(body.churchName || '').trim();
+      const branch = String(body.branch || '').trim();
+      const district = String(body.district || '').trim();
+      const province = String(body.province || '').trim();
+      const venue = String(body.venue || '').trim();
+      const fullName = String(body.fullName || '').trim();
+      const username = validateUsername(String(body.username || ''));
+      const pin = validatePin(String(body.pin || ''));
+      const requestedTenantId = body.customTenantId ? normalizeTenantIdInput(String(body.customTenantId)) : '';
+
+      if (!churchName || churchName.length < 2) {
+        return jsonResponse({ error: 'Church organization name is required (min 2 characters).' }, 400);
+      }
+      if (!fullName || fullName.length < 2) {
+        return jsonResponse({ error: 'Administrator full name is required.' }, 400);
+      }
+      if (!username) {
+        return jsonResponse({ error: 'Username must be 3–32 characters (letters, numbers, dot, underscore, hyphen).' }, 400);
+      }
+      if (!pin) {
+        return jsonResponse({ error: 'Security PIN must be exactly 4 numeric digits.' }, 400);
+      }
+      if (requestedTenantId && (requestedTenantId.length < 4 || requestedTenantId.length > 24)) {
+        return jsonResponse({ error: 'Custom Workspace ID must be 4–24 alphanumeric characters.' }, 400);
+      }
+
+      let tenantId = requestedTenantId || generateTenantId();
+      if (requestedTenantId) {
+        const existingTenant = await ctx.db
+          .prepare('SELECT id FROM tenants WHERE id = ?')
+          .bind(tenantId)
+          .first();
+        if (existingTenant) {
+          return jsonResponse({ error: `Workspace ID "${tenantId}" is already registered. Choose another or leave blank.` }, 409);
+        }
+      } else {
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const exists = await ctx.db.prepare('SELECT id FROM tenants WHERE id = ?').bind(tenantId).first();
+          if (!exists) break;
+          tenantId = generateTenantId();
+        }
+      }
+
+      const now = new Date().toISOString();
+      const adminId = crypto.randomUUID();
+      const pinHash = await hashPin(pin);
+
+      await ctx.db
+        .prepare(
+          `INSERT INTO tenants (id, name, branch, district, province, phone, address, email, venue, logo, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, '', '', '', ?, '', ?, ?)`
+        )
+        .bind(tenantId, churchName, branch, district, province, venue, now, now)
+        .run();
+
+      // Seed settings_church record for client sync parity
+      const settingsSyncId = crypto.randomUUID();
+      await ctx.db
+        .prepare(
+          `INSERT INTO settings_church (sync_id, tenant_id, name, logo, branch, district, province, phone, address, email, venue, updated_at, deleted_at)
+           VALUES (?, ?, ?, '', ?, ?, ?, '', '', '', ?, ?, NULL)`
+        )
+        .bind(settingsSyncId, tenantId, churchName, branch, district, province, venue, now)
+        .run();
+
+      await ctx.db
+        .prepare(
+          `INSERT INTO users (id, tenant_id, full_name, username, pin_hash, role, is_active, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'admin', 1, ?, ?)`
+        )
+        .bind(adminId, tenantId, fullName, username, pinHash, now, now)
+        .run();
+
+      const claims: AuthSessionClaims = {
+        userId: adminId,
+        tenantId,
+        username,
+        fullName,
+        role: 'admin',
+        exp: Date.now() + 1000 * 60 * 60 * 24 * 7 // 7 days
+      };
+      const token = await signSessionToken(claims, getSigningSecret(ctx.sessionSecret));
+
+      return jsonResponse({
+        token,
+        user: {
+          id: adminId,
+          tenantId,
+          fullName,
+          username,
+          role: 'admin' as UserRole,
+          isActive: true,
+          createdAt: now
+        },
+        tenant: {
+          id: tenantId,
+          name: churchName,
+          branch,
+          district,
+          province,
+          phone: '',
+          address: '',
+          email: '',
+          venue,
+          logo: '',
+          createdAt: now,
+          updatedAt: now
+        }
+      }, 201);
+    }
+
+    // 3. Login into Existing Church Workspace
+    if (path === '/api/auth/login' && method === 'POST') {
+      const body = await readJsonBody(request);
+      if (!body) return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+
+      const tenantId = normalizeTenantIdInput(String(body.tenantId || ''));
+      const username = validateUsername(String(body.username || ''));
+      const pin = validatePin(String(body.pin || ''));
+
+      if (!tenantId || !username || !pin) {
+        return jsonResponse({ error: 'Workspace ID, valid username, and 4-digit PIN are required.' }, 400);
+      }
+
+      const dbTenant = await ctx.db
+        .prepare('SELECT id, name, branch, district, province, phone, address, email, venue, logo, created_at, updated_at FROM tenants WHERE id = ?')
+        .bind(tenantId)
+        .first<Record<string, unknown>>();
+
+      if (!dbTenant) {
+        return jsonResponse({ error: 'Invalid Workspace ID, username, or PIN.' }, 401);
+      }
+
+      const dbUser = await ctx.db
+        .prepare('SELECT id, tenant_id, full_name, username, pin_hash, role, is_active, created_at FROM users WHERE tenant_id = ? AND username = ?')
+        .bind(tenantId, username)
+        .first<Record<string, unknown>>();
+
+      if (!dbUser || Number(dbUser.is_active) !== 1) {
+        return jsonResponse({ error: 'Invalid Workspace ID, username, or PIN.' }, 401);
+      }
+
+      const validPin = await verifyPinHash(pin, String(dbUser.pin_hash || ''));
+      if (!validPin) {
+        return jsonResponse({ error: 'Invalid Workspace ID, username, or PIN.' }, 401);
+      }
+
+      const role = String(dbUser.role) as UserRole;
+      const claims: AuthSessionClaims = {
+        userId: String(dbUser.id),
+        tenantId,
+        username: String(dbUser.username),
+        fullName: String(dbUser.full_name),
+        role,
+        exp: Date.now() + 1000 * 60 * 60 * 24 * 7
+      };
+      const token = await signSessionToken(claims, getSigningSecret(ctx.sessionSecret));
+
+      return jsonResponse({
+        token,
+        user: formatPublicUser(dbUser),
+        tenant: formatTenant(dbTenant)
+      });
+    }
+
+    // 4. Verify Current PIN (for Terminal Screen Unlock while online)
+    if (path === '/api/auth/verify-pin' && method === 'POST') {
+      const auth = await authenticateRequest(request, ctx);
+      if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
+
+      const body = await readJsonBody(request);
+      const pin = validatePin(String(body?.pin || ''));
+      if (!pin) return jsonResponse({ error: '4-digit PIN is required.' }, 400);
+
+      const row = await ctx.db
+        .prepare('SELECT pin_hash FROM users WHERE id = ? AND tenant_id = ?')
+        .bind(auth.claims.userId, auth.claims.tenantId)
+        .first<Record<string, unknown>>();
+
+      if (!row) return jsonResponse({ error: 'User not found' }, 404);
+      const ok = await verifyPinHash(pin, String(row.pin_hash || ''));
+      if (!ok) return jsonResponse({ error: 'Invalid security PIN.' }, 401);
+
+      return jsonResponse({ ok: true });
+    }
+
+    // 5. Current Session Profile
+    if (path === '/api/auth/me' && method === 'GET') {
+      const auth = await authenticateRequest(request, ctx);
+      if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
+      return jsonResponse({
+        user: formatPublicUser(auth.dbUser),
+        tenant: formatTenant(auth.dbTenant)
+      });
+    }
+
+    // 6. List Users in Tenant (Admin Only)
+    if (path === '/api/users' && method === 'GET') {
+      const auth = await authenticateRequest(request, ctx);
+      if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (auth.claims.role !== 'admin') {
+        return jsonResponse({ error: 'Forbidden: Only Church Admins can manage user accounts.' }, 403);
+      }
+
+      const res = await ctx.db
+        .prepare('SELECT id, tenant_id, full_name, username, role, is_active, created_at FROM users WHERE tenant_id = ? ORDER BY created_at ASC')
+        .bind(auth.claims.tenantId)
+        .all<Record<string, unknown>>();
+
+      return jsonResponse({
+        users: (res.results || []).map(formatPublicUser)
+      });
+    }
+
+    // 7. Create User Account in Tenant (Admin Only)
+    if (path === '/api/users' && method === 'POST') {
+      const auth = await authenticateRequest(request, ctx);
+      if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (auth.claims.role !== 'admin') {
+        return jsonResponse({ error: 'Forbidden: Only Church Admins can create user accounts.' }, 403);
+      }
+
+      const body = await readJsonBody(request);
+      if (!body) return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+
+      const fullName = String(body.fullName || '').trim();
+      const username = validateUsername(String(body.username || ''));
+      const pin = validatePin(String(body.pin || ''));
+      const role = String(body.role || 'standard') as UserRole;
+
+      if (!fullName || fullName.length < 2) {
+        return jsonResponse({ error: 'Full name is required.' }, 400);
+      }
+      if (!username) {
+        return jsonResponse({ error: 'Username must be 3–32 characters (letters, numbers, dot, underscore, hyphen).' }, 400);
+      }
+      if (!pin) {
+        return jsonResponse({ error: 'PIN must be exactly 4 numeric digits.' }, 400);
+      }
+      if (!VALID_ROLES.has(role)) {
+        return jsonResponse({ error: 'Invalid role selected.' }, 400);
+      }
+
+      const dup = await ctx.db
+        .prepare('SELECT id FROM users WHERE tenant_id = ? AND username = ?')
+        .bind(auth.claims.tenantId, username)
+        .first();
+      if (dup) {
+        return jsonResponse({ error: `Username "${username}" already exists in this church workspace.` }, 409);
+      }
+
+      const id = crypto.randomUUID();
+      const now = new Date().toISOString();
+      const pinHash = await hashPin(pin);
+
+      await ctx.db
+        .prepare(
+          `INSERT INTO users (id, tenant_id, full_name, username, pin_hash, role, is_active, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`
+        )
+        .bind(id, auth.claims.tenantId, fullName, username, pinHash, role, now, now)
+        .run();
+
+      return jsonResponse({
+        user: {
+          id,
+          tenantId: auth.claims.tenantId,
+          fullName,
+          username,
+          role,
+          isActive: true,
+          createdAt: now
+        }
+      }, 201);
+    }
+
+    // 8. Update or Delete User Account in Tenant (Admin Only)
+    if (path.startsWith('/api/users/') && (method === 'PATCH' || method === 'DELETE')) {
+      const auth = await authenticateRequest(request, ctx);
+      if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (auth.claims.role !== 'admin') {
+        return jsonResponse({ error: 'Forbidden: Only Church Admins can modify user accounts.' }, 403);
+      }
+
+      const targetId = path.slice('/api/users/'.length).trim();
+      if (!targetId) return jsonResponse({ error: 'User ID required.' }, 400);
+
+      const targetUser = await ctx.db
+        .prepare('SELECT id, tenant_id, full_name, username, role, is_active, created_at FROM users WHERE id = ? AND tenant_id = ?')
+        .bind(targetId, auth.claims.tenantId)
+        .first<Record<string, unknown>>();
+
+      if (!targetUser) {
+        return jsonResponse({ error: 'User not found in this workspace.' }, 404);
+      }
+
+      if (method === 'DELETE') {
+        if (targetId === auth.claims.userId) {
+          return jsonResponse({ error: 'You cannot delete your own active administrator account.' }, 400);
+        }
+        await ctx.db
+          .prepare('DELETE FROM users WHERE id = ? AND tenant_id = ?')
+          .bind(targetId, auth.claims.tenantId)
+          .run();
+        return jsonResponse({ deleted: true, id: targetId });
+      }
+
+      // PATCH
+      const body = await readJsonBody(request);
+      if (!body) return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+
+      const nextFullName = body.fullName !== undefined ? String(body.fullName).trim() : String(targetUser.full_name);
+      const nextRole = body.role !== undefined ? String(body.role) : String(targetUser.role);
+      const nextActive = body.isActive !== undefined ? (body.isActive ? 1 : 0) : Number(targetUser.is_active);
+      const now = new Date().toISOString();
+
+      if (!nextFullName || nextFullName.length < 2) {
+        return jsonResponse({ error: 'Full name cannot be empty.' }, 400);
+      }
+      if (!VALID_ROLES.has(nextRole)) {
+        return jsonResponse({ error: 'Invalid role.' }, 400);
+      }
+
+      // Prevent locking out the last active admin
+      if (String(targetUser.role) === 'admin' && (nextRole !== 'admin' || nextActive === 0)) {
+        const adminsRes = await ctx.db
+          .prepare("SELECT id FROM users WHERE tenant_id = ? AND role = 'admin' AND is_active = 1")
+          .bind(auth.claims.tenantId)
+          .all<Record<string, unknown>>();
+        const activeAdmins = adminsRes.results || [];
+        if (activeAdmins.length <= 1 && activeAdmins.some(a => String(a.id) === targetId)) {
+          return jsonResponse({ error: 'Workspace must maintain at least one active Administrator.' }, 400);
+        }
+      }
+
+      if (body.pin !== undefined && String(body.pin).trim() !== '') {
+        const nextPin = validatePin(String(body.pin));
+        if (!nextPin) return jsonResponse({ error: 'New PIN must be exactly 4 numeric digits.' }, 400);
+        const newHash = await hashPin(nextPin);
+        await ctx.db
+          .prepare('UPDATE users SET full_name = ?, role = ?, is_active = ?, pin_hash = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+          .bind(nextFullName, nextRole, nextActive, newHash, now, targetId, auth.claims.tenantId)
+          .run();
+      } else {
+        await ctx.db
+          .prepare('UPDATE users SET full_name = ?, role = ?, is_active = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+          .bind(nextFullName, nextRole, nextActive, now, targetId, auth.claims.tenantId)
+          .run();
+      }
+
+      const updated = await ctx.db
+        .prepare('SELECT id, tenant_id, full_name, username, role, is_active, created_at FROM users WHERE id = ? AND tenant_id = ?')
+        .bind(targetId, auth.claims.tenantId)
+        .first<Record<string, unknown>>();
+
+      return jsonResponse({ user: formatPublicUser(updated!) });
+    }
+
+    // 9. Cloud Sync Push (Authenticated + RBAC Enforced per Table)
+    if (path === '/api/sync/push' && method === 'POST') {
+      const auth = await authenticateRequest(request, ctx);
+      if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
+
+      const body = await readJsonBody(request);
+      const changes = Array.isArray(body?.changes) ? body!.changes : null;
+      if (!changes) return jsonResponse({ error: 'Expected changes array.' }, 400);
+
+      const tenantId = auth.claims.tenantId;
+      const role = auth.claims.role;
+      const applied: string[] = [];
+      const rejected: Array<{ syncId: string; table: string; reason: string }> = [];
+
+      for (const rawItem of changes) {
+        if (!rawItem || typeof rawItem !== 'object') continue;
+        const item = rawItem as Record<string, unknown>;
+        const table = String(item.table || '') as SyncTableName;
+        const op = String(item.op || 'upsert');
+        const syncId = String(item.syncId || '').trim();
+        const updatedAt = String(item.updatedAt || new Date().toISOString());
+        const payload = (item.payload && typeof item.payload === 'object' ? item.payload : {}) as Record<string, unknown>;
+
+        if (!syncId) continue;
+
+        if (!canMutateTable(role, table)) {
+          rejected.push({
+            syncId,
+            table,
+            reason: `Role "${role}" does not have write permission for ${table}.`
+          });
+          continue;
+        }
+
+        if (op === 'delete') {
+          const deletedAt = updatedAt;
+          switch (table) {
+            case 'members':
+              await ctx.db.prepare('UPDATE members SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
+              applied.push(syncId);
+              break;
+            case 'events':
+              await ctx.db.prepare('UPDATE events SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
+              applied.push(syncId);
+              break;
+            case 'transactions':
+              await ctx.db.prepare('UPDATE transactions SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
+              applied.push(syncId);
+              break;
+            case 'settings_church':
+              await ctx.db.prepare('UPDATE settings_church SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
+              applied.push(syncId);
+              break;
+            case 'bible_interactions':
+              await ctx.db.prepare('UPDATE bible_interactions SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
+              applied.push(syncId);
+              break;
+            case 'study_notes':
+              await ctx.db.prepare('UPDATE study_notes SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
+              applied.push(syncId);
+              break;
+            case 'study_topics':
+              await ctx.db.prepare('UPDATE study_topics SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
+              applied.push(syncId);
+              break;
+            case 'reading_progress':
+              await ctx.db.prepare('UPDATE reading_progress SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
+              applied.push(syncId);
+              break;
+          }
+          continue;
+        }
+
+        // Upsert (INSERT OR REPLACE parameterized strictly per table)
+        switch (table) {
+          case 'members':
+            await ctx.db
+              .prepare(
+                `INSERT OR REPLACE INTO members
+                 (sync_id, tenant_id, full_name, position, gender, member_group, phone, email, address, dob, updated_at, deleted_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+              )
+              .bind(
+                syncId,
+                tenantId,
+                String(payload.fullName || ''),
+                String(payload.position || ''),
+                String(payload.gender || 'Male'),
+                String(payload.group || 'Adult'),
+                String(payload.phone || ''),
+                String(payload.email || ''),
+                String(payload.address || ''),
+                String(payload.dob || ''),
+                updatedAt
+              )
+              .run();
+            applied.push(syncId);
+            break;
+
+          case 'events':
+            await ctx.db
+              .prepare(
+                `INSERT OR REPLACE INTO events
+                 (sync_id, tenant_id, name, venue, date, end_date, time, expected_contribution, reminder_set, rsvps_json, category, updated_at, deleted_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+              )
+              .bind(
+                syncId,
+                tenantId,
+                String(payload.name || ''),
+                String(payload.venue || ''),
+                String(payload.date || ''),
+                String(payload.endDate || ''),
+                String(payload.time || ''),
+                Number(payload.expectedContribution || 0),
+                payload.reminderSet ? 1 : 0,
+                JSON.stringify(payload.rsvps && typeof payload.rsvps === 'object' ? payload.rsvps : {}),
+                String(payload.category || 'Service'),
+                updatedAt
+              )
+              .run();
+            applied.push(syncId);
+            break;
+
+          case 'transactions':
+            await ctx.db
+              .prepare(
+                `INSERT OR REPLACE INTO transactions
+                 (sync_id, tenant_id, type, category, amount, event_sync_id, member_sync_id, date, notes, updated_at, deleted_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+              )
+              .bind(
+                syncId,
+                tenantId,
+                payload.type === 'expense' ? 'expense' : 'income',
+                String(payload.category || ''),
+                Number(payload.amount || 0),
+                payload.eventSyncId ? String(payload.eventSyncId) : null,
+                payload.memberSyncId ? String(payload.memberSyncId) : null,
+                String(payload.date || new Date().toISOString().split('T')[0]),
+                String(payload.notes || ''),
+                updatedAt
+              )
+              .run();
+            applied.push(syncId);
+            break;
+
+          case 'settings_church':
+            await ctx.db
+              .prepare(
+                `INSERT OR REPLACE INTO settings_church
+                 (sync_id, tenant_id, name, logo, branch, district, province, phone, address, email, venue, updated_at, deleted_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+              )
+              .bind(
+                syncId,
+                tenantId,
+                String(payload.name || ''),
+                String(payload.logo || ''),
+                String(payload.branch || ''),
+                String(payload.district || ''),
+                String(payload.province || ''),
+                String(payload.phone || ''),
+                String(payload.address || ''),
+                String(payload.email || ''),
+                String(payload.venue || ''),
+                updatedAt
+              )
+              .run();
+
+            // Keep tenants table in sync with church profile metadata
+            await ctx.db
+              .prepare(
+                `UPDATE tenants
+                 SET name = ?, logo = ?, branch = ?, district = ?, province = ?, phone = ?, address = ?, email = ?, venue = ?, updated_at = ?
+                 WHERE id = ?`
+              )
+              .bind(
+                String(payload.name || auth.dbTenant.name || ''),
+                String(payload.logo || ''),
+                String(payload.branch || ''),
+                String(payload.district || ''),
+                String(payload.province || ''),
+                String(payload.phone || ''),
+                String(payload.address || ''),
+                String(payload.email || ''),
+                String(payload.venue || ''),
+                updatedAt,
+                tenantId
+              )
+              .run();
+            applied.push(syncId);
+            break;
+
+          case 'bible_interactions':
+            await ctx.db
+              .prepare(
+                `INSERT OR REPLACE INTO bible_interactions
+                 (sync_id, tenant_id, version, book, chapter, verse, type, color, notes, created_at, updated_at, deleted_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+              )
+              .bind(
+                syncId,
+                tenantId,
+                String(payload.version || 'SEED'),
+                String(payload.book || 'Genesis'),
+                Number(payload.chapter || 1),
+                Number(payload.verse || 1),
+                payload.type === 'bookmark' ? 'bookmark' : 'highlight',
+                String(payload.color || ''),
+                String(payload.notes || ''),
+                String(payload.createdAt || updatedAt),
+                updatedAt
+              )
+              .run();
+            applied.push(syncId);
+            break;
+
+          case 'study_notes':
+            await ctx.db
+              .prepare(
+                `INSERT OR REPLACE INTO study_notes
+                 (sync_id, tenant_id, title, raw_content, html_content, linked_verses_json, updated_at, deleted_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`
+              )
+              .bind(
+                syncId,
+                tenantId,
+                String(payload.title || 'Untitled Note'),
+                String(payload.rawContent || ''),
+                String(payload.htmlContent || ''),
+                JSON.stringify(Array.isArray(payload.linkedVerses) ? payload.linkedVerses : []),
+                updatedAt
+              )
+              .run();
+            applied.push(syncId);
+            break;
+
+          case 'study_topics':
+            await ctx.db
+              .prepare(
+                `INSERT OR REPLACE INTO study_topics
+                 (sync_id, tenant_id, title, description, category, verses_json, created_at, updated_at, deleted_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+              )
+              .bind(
+                syncId,
+                tenantId,
+                String(payload.title || ''),
+                String(payload.description || ''),
+                String(payload.category || 'Faith'),
+                JSON.stringify(Array.isArray(payload.verses) ? payload.verses : []),
+                String(payload.createdAt || updatedAt),
+                updatedAt
+              )
+              .run();
+            applied.push(syncId);
+            break;
+
+          case 'reading_progress':
+            await ctx.db
+              .prepare(
+                `INSERT OR REPLACE INTO reading_progress
+                 (sync_id, tenant_id, group_name, topic_sync_id, completed_verses_json, progress_percent, last_updated, updated_at, deleted_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+              )
+              .bind(
+                syncId,
+                tenantId,
+                String(payload.groupName || ''),
+                String(payload.topicSyncId || ''),
+                JSON.stringify(Array.isArray(payload.completedVerses) ? payload.completedVerses : []),
+                Number(payload.progressPercent || 0),
+                String(payload.lastUpdated || updatedAt),
+                updatedAt
+              )
+              .run();
+            applied.push(syncId);
+            break;
+        }
+      }
+
+      return jsonResponse({
+        ok: true,
+        applied,
+        rejected,
+        serverTime: new Date().toISOString()
+      });
+    }
+
+    // 10. Cloud Sync Pull (Authenticated, Tenant-Isolated)
+    if (path === '/api/sync/pull' && method === 'GET') {
+      const auth = await authenticateRequest(request, ctx);
+      if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
+
+      const tenantId = auth.claims.tenantId;
+      const since = url.searchParams.get('since') || '';
+      const hasSince = since.trim().length > 0;
+
+      const queryTable = async (tableSqlWithSince: string, tableSqlAll: string) => {
+        if (hasSince) {
+          const res = await ctx.db.prepare(tableSqlWithSince).bind(tenantId, since).all<Record<string, unknown>>();
+          return res.results || [];
+        }
+        const res = await ctx.db.prepare(tableSqlAll).bind(tenantId).all<Record<string, unknown>>();
+        return res.results || [];
+      };
+
+      const [
+        settingsRows,
+        memberRows,
+        eventRows,
+        transactionRows,
+        interactionRows,
+        noteRows,
+        topicRows,
+        progressRows
+      ] = await Promise.all([
+        queryTable(
+          'SELECT * FROM settings_church WHERE tenant_id = ? AND updated_at > ?',
+          'SELECT * FROM settings_church WHERE tenant_id = ? AND deleted_at IS NULL'
+        ),
+        queryTable(
+          'SELECT * FROM members WHERE tenant_id = ? AND updated_at > ?',
+          'SELECT * FROM members WHERE tenant_id = ? AND deleted_at IS NULL'
+        ),
+        queryTable(
+          'SELECT * FROM events WHERE tenant_id = ? AND updated_at > ?',
+          'SELECT * FROM events WHERE tenant_id = ? AND deleted_at IS NULL'
+        ),
+        queryTable(
+          'SELECT * FROM transactions WHERE tenant_id = ? AND updated_at > ?',
+          'SELECT * FROM transactions WHERE tenant_id = ? AND deleted_at IS NULL'
+        ),
+        queryTable(
+          'SELECT * FROM bible_interactions WHERE tenant_id = ? AND updated_at > ?',
+          'SELECT * FROM bible_interactions WHERE tenant_id = ? AND deleted_at IS NULL'
+        ),
+        queryTable(
+          'SELECT * FROM study_notes WHERE tenant_id = ? AND updated_at > ?',
+          'SELECT * FROM study_notes WHERE tenant_id = ? AND deleted_at IS NULL'
+        ),
+        queryTable(
+          'SELECT * FROM study_topics WHERE tenant_id = ? AND updated_at > ?',
+          'SELECT * FROM study_topics WHERE tenant_id = ? AND deleted_at IS NULL'
+        ),
+        queryTable(
+          'SELECT * FROM reading_progress WHERE tenant_id = ? AND updated_at > ?',
+          'SELECT * FROM reading_progress WHERE tenant_id = ? AND deleted_at IS NULL'
+        )
+      ]);
+
+      const safeParseJson = <T,>(raw: unknown, fallback: T): T => {
+        try {
+          if (typeof raw !== 'string' || !raw) return fallback;
+          return JSON.parse(raw) as T;
+        } catch {
+          return fallback;
+        }
+      };
+
+      return jsonResponse({
+        serverTime: new Date().toISOString(),
+        tenant: formatTenant(auth.dbTenant),
+        user: formatPublicUser(auth.dbUser),
+        data: {
+          settings_church: settingsRows.map(r => ({
+            syncId: String(r.sync_id),
+            name: String(r.name || ''),
+            logo: String(r.logo || ''),
+            branch: String(r.branch || ''),
+            district: String(r.district || ''),
+            province: String(r.province || ''),
+            phone: String(r.phone || ''),
+            address: String(r.address || ''),
+            email: String(r.email || ''),
+            venue: String(r.venue || ''),
+            updatedAt: String(r.updated_at),
+            deletedAt: r.deleted_at ? String(r.deleted_at) : null
+          })),
+          members: memberRows.map(r => ({
+            syncId: String(r.sync_id),
+            fullName: String(r.full_name || ''),
+            position: String(r.position || ''),
+            gender: String(r.gender || 'Male'),
+            group: String(r.member_group || 'Adult'),
+            phone: String(r.phone || ''),
+            email: String(r.email || ''),
+            address: String(r.address || ''),
+            dob: String(r.dob || ''),
+            updatedAt: String(r.updated_at),
+            deletedAt: r.deleted_at ? String(r.deleted_at) : null
+          })),
+          events: eventRows.map(r => ({
+            syncId: String(r.sync_id),
+            name: String(r.name || ''),
+            venue: String(r.venue || ''),
+            date: String(r.date || ''),
+            endDate: String(r.end_date || ''),
+            time: String(r.time || ''),
+            expectedContribution: Number(r.expected_contribution || 0),
+            reminderSet: Number(r.reminder_set) === 1,
+            rsvps: safeParseJson<Record<number, 'Attending' | 'Maybe' | 'Declined'>>(r.rsvps_json, {}),
+            category: String(r.category || 'Service'),
+            updatedAt: String(r.updated_at),
+            deletedAt: r.deleted_at ? String(r.deleted_at) : null
+          })),
+          transactions: transactionRows.map(r => ({
+            syncId: String(r.sync_id),
+            type: r.type === 'expense' ? 'expense' : 'income',
+            category: String(r.category || ''),
+            amount: Number(r.amount || 0),
+            eventSyncId: r.event_sync_id ? String(r.event_sync_id) : null,
+            memberSyncId: r.member_sync_id ? String(r.member_sync_id) : null,
+            date: String(r.date || ''),
+            notes: String(r.notes || ''),
+            updatedAt: String(r.updated_at),
+            deletedAt: r.deleted_at ? String(r.deleted_at) : null
+          })),
+          bible_interactions: interactionRows.map(r => ({
+            syncId: String(r.sync_id),
+            version: String(r.version || ''),
+            book: String(r.book || ''),
+            chapter: Number(r.chapter || 1),
+            verse: Number(r.verse || 1),
+            type: r.type === 'bookmark' ? 'bookmark' : 'highlight',
+            color: String(r.color || ''),
+            notes: String(r.notes || ''),
+            createdAt: String(r.created_at || ''),
+            updatedAt: String(r.updated_at),
+            deletedAt: r.deleted_at ? String(r.deleted_at) : null
+          })),
+          study_notes: noteRows.map(r => ({
+            syncId: String(r.sync_id),
+            title: String(r.title || ''),
+            rawContent: String(r.raw_content || ''),
+            htmlContent: String(r.html_content || ''),
+            linkedVerses: safeParseJson<string[]>(r.linked_verses_json, []),
+            updatedAt: String(r.updated_at),
+            deletedAt: r.deleted_at ? String(r.deleted_at) : null
+          })),
+          study_topics: topicRows.map(r => ({
+            syncId: String(r.sync_id),
+            title: String(r.title || ''),
+            description: String(r.description || ''),
+            category: String(r.category || ''),
+            verses: safeParseJson<string[]>(r.verses_json, []),
+            createdAt: String(r.created_at || ''),
+            updatedAt: String(r.updated_at),
+            deletedAt: r.deleted_at ? String(r.deleted_at) : null
+          })),
+          reading_progress: progressRows.map(r => ({
+            syncId: String(r.sync_id),
+            groupName: String(r.group_name || ''),
+            topicSyncId: String(r.topic_sync_id || ''),
+            completedVerses: safeParseJson<string[]>(r.completed_verses_json, []),
+            progressPercent: Number(r.progress_percent || 0),
+            lastUpdated: String(r.last_updated || ''),
+            updatedAt: String(r.updated_at),
+            deletedAt: r.deleted_at ? String(r.deleted_at) : null
+          }))
+        }
+      });
+    }
+
+    // 11. Tenant Data Wipe (Admin Only)
+    if (path === '/api/tenant/wipe' && method === 'POST') {
+      const auth = await authenticateRequest(request, ctx);
+      if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (auth.claims.role !== 'admin') {
+        return jsonResponse({ error: 'Forbidden: Only Church Admins can wipe workspace records.' }, 403);
+      }
+
+      const now = new Date().toISOString();
+      const tenantId = auth.claims.tenantId;
+      await ctx.db.prepare('UPDATE members SET deleted_at = ?, updated_at = ? WHERE tenant_id = ?').bind(now, now, tenantId).run();
+      await ctx.db.prepare('UPDATE events SET deleted_at = ?, updated_at = ? WHERE tenant_id = ?').bind(now, now, tenantId).run();
+      await ctx.db.prepare('UPDATE transactions SET deleted_at = ?, updated_at = ? WHERE tenant_id = ?').bind(now, now, tenantId).run();
+      await ctx.db.prepare('UPDATE bible_interactions SET deleted_at = ?, updated_at = ? WHERE tenant_id = ?').bind(now, now, tenantId).run();
+      await ctx.db.prepare('UPDATE study_notes SET deleted_at = ?, updated_at = ? WHERE tenant_id = ?').bind(now, now, tenantId).run();
+      await ctx.db.prepare('UPDATE study_topics SET deleted_at = ?, updated_at = ? WHERE tenant_id = ?').bind(now, now, tenantId).run();
+      await ctx.db.prepare('UPDATE reading_progress SET deleted_at = ?, updated_at = ? WHERE tenant_id = ?').bind(now, now, tenantId).run();
+
+      return jsonResponse({ ok: true, wipedAt: now });
+    }
+
+    return jsonResponse({ error: 'API route not found' }, 404);
+  } catch (err) {
+    console.error('[API Error]', err);
+    return jsonResponse({ error: 'Internal server error' }, 500);
+  }
+}

@@ -1,8 +1,9 @@
 import { Link, useLocation } from "react-router-dom";
-import { LayoutDashboard, Users, Calendar, Wallet, Settings, BookOpen, X } from "lucide-react";
+import { LayoutDashboard, Users, Calendar, Wallet, Settings, BookOpen, X, Cloud, CloudOff } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db } from "@/db";
+import { useAuth } from "@/lib/auth";
 
 const navigation = [
   { name: 'Dashboard', href: '/', icon: LayoutDashboard },
@@ -15,7 +16,8 @@ const navigation = [
 
 export function Sidebar({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen: (open: boolean) => void }) {
   const location = useLocation();
-  const churchSettings = useLiveQuery(() => db.settings_church.toCollection().last());
+  const { tenant, syncState, isLocalSandbox, isOfflineSession } = useAuth();
+  const churchSettings = useLiveQuery(() => db.settings_church.toCollection().last(), [tenant?.id]);
 
   return (
     <>
@@ -36,16 +38,18 @@ export function Sidebar({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen: (op
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3 w-full">
               <img 
-                src={churchSettings?.logo || "/church-logo.png"} 
+                src={churchSettings?.logo || tenant?.logo || "/church-logo.png"} 
                 className="w-8 h-8 md:w-10 md:h-10 object-cover rounded-lg shrink-0 border border-gold-500/25 shadow-[0_0_15px_rgba(251,191,36,0.2)]" 
                 alt="Church Emblem" 
                 referrerPolicy="no-referrer"
               />
               <div className="min-w-0 flex-1">
                 <h1 className="text-white font-bold tracking-tight text-xs md:text-sm truncate">
-                  {churchSettings?.name || "Apostolic Faith Church"}
+                  {churchSettings?.name || tenant?.name || "Church Master Pro"}
                 </h1>
-                <p className="text-[9px] md:text-[10px] text-gold-500/70 uppercase tracking-widest font-semibold truncate">Church Master Pro</p>
+                <p className="text-[9px] md:text-[10px] text-gold-500/80 uppercase tracking-widest font-mono font-semibold truncate">
+                  {tenant?.id || "Church Master Pro"}
+                </p>
               </div>
             </div>
             <button 
@@ -84,12 +88,37 @@ export function Sidebar({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen: (op
           })}
         </nav>
         <div className="p-3 md:p-4 border-t border-midnight-800">
-          <div className="p-2 md:p-3 bg-midnight-950 rounded-lg border border-midnight-800">
-            <div className="flex items-center gap-2 mb-1">
-              <div className="w-1.5 h-1.5 md:w-2 md:h-2 bg-green-500 rounded-full animate-pulse"></div>
-              <span className="text-[9px] md:text-[10px] uppercase tracking-tighter text-slate-500 font-bold">System Status</span>
+          <div className="p-2.5 md:p-3 bg-midnight-950 rounded-lg border border-midnight-800 space-y-1">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <div className={`w-2 h-2 rounded-full ${
+                  isLocalSandbox || isOfflineSession || syncState.status === 'offline'
+                    ? 'bg-amber-500'
+                    : syncState.status === 'error'
+                      ? 'bg-rose-500'
+                      : 'bg-emerald-500 animate-pulse'
+                }`} />
+                <span className="text-[9px] md:text-[10px] uppercase tracking-tighter text-slate-500 font-bold">
+                  {isLocalSandbox ? 'Local Sandbox' : 'Cloudflare D1 Sync'}
+                </span>
+              </div>
+              {isLocalSandbox || isOfflineSession || syncState.status === 'offline' ? (
+                <CloudOff className="w-3 h-3 text-amber-500" />
+              ) : (
+                <Cloud className="w-3 h-3 text-emerald-400" />
+              )}
             </div>
-            <p className="text-[10px] md:text-xs text-slate-400">Local Sandbox: 100% Offline</p>
+            <p className="text-[10px] md:text-xs text-slate-400 truncate">
+              {isLocalSandbox
+                ? 'Offline Standalone Mode'
+                : syncState.status === 'syncing'
+                  ? 'Syncing workspace...'
+                  : syncState.pendingCount > 0
+                    ? `${syncState.pendingCount} pending change(s)`
+                    : syncState.lastSyncedAt
+                      ? 'Workspace Synchronized'
+                      : 'Multi-Tenant Connected'}
+            </p>
           </div>
         </div>
       </aside>

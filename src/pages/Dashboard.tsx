@@ -4,8 +4,10 @@ import { db } from "@/db";
 import { Users, Wallet, Calendar as CalendarIcon, TrendingUp, Plus, UserPlus, FileText, Sparkles, BookOpen } from "lucide-react";
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { Link } from "react-router-dom";
+import { useAuth } from "@/lib/auth";
 
 export function Dashboard() {
+  const { permissions, tenant, isLocalSandbox, syncState } = useAuth();
   const [fabOpen, setFabOpen] = useState(false);
   const members = useLiveQuery(() => db.members.toArray()) || [];
   const events = useLiveQuery(() => db.events.toArray()) || [];
@@ -388,42 +390,54 @@ export function Dashboard() {
 
           <div className="h-32 md:h-48 bg-gradient-to-br from-midnight-900 to-midnight-950 border border-midnight-800 rounded-xl p-4 md:p-6 relative overflow-hidden shadow-xl">
              <div className="relative z-10">
-               <h3 className="text-white font-bold text-sm md:text-base">Secure Offline Core</h3>
-               <p className="text-[10px] md:text-xs text-slate-400 mt-1 md:mt-2 w-3/4">Data is encrypted and stored locally in your browser's IndexedDB environment. Cloud independent.</p>
+               <h3 className="text-white font-bold text-sm md:text-base">
+                 {isLocalSandbox ? "Local Offline Core" : "Cloudflare D1 & Offline Core"}
+               </h3>
+               <p className="text-[10px] md:text-xs text-slate-400 mt-1 md:mt-2 w-4/5 leading-relaxed">
+                 {isLocalSandbox
+                   ? "Running in local sandbox mode inside IndexedDB. Sign into a Church Workspace in Settings to sync across devices."
+                   : `Isolated workspace ${tenant?.id || ""} stored locally in IndexedDB and continuously synced with Cloudflare D1 (${syncState.status}).`}
+               </p>
              </div>
              <Wallet className="absolute -right-4 -bottom-4 md:-right-4 md:-bottom-4 w-24 h-24 md:w-32 md:h-32 text-midnight-800 opacity-20" />
           </div>
         </div>
       </div>
 
-      <div className="fixed bottom-6 right-6 md:bottom-8 md:right-8 z-50 flex flex-col items-end gap-3">
-        {fabOpen && (
-          <div className="flex flex-col items-end gap-3 animate-in fade-in slide-in-from-bottom-5 duration-200">
-            <Link 
-              to="/members?add=true" 
-              className="flex items-center gap-2 bg-midnight-800 hover:bg-midnight-700 text-white px-4 py-2 rounded-xl shadow-xl border border-midnight-700 transition cursor-pointer"
-              onClick={() => setFabOpen(false)}
-            >
-              <span className="text-[10px] md:text-xs font-bold uppercase tracking-wider">Add Member</span>
-              <UserPlus className="w-4 h-4 text-blue-400" />
-            </Link>
-            <Link 
-              to="/accounting?add=true" 
-              className="flex items-center gap-2 bg-midnight-800 hover:bg-midnight-700 text-white px-4 py-2 rounded-xl shadow-xl border border-midnight-700 transition cursor-pointer"
-              onClick={() => setFabOpen(false)}
-            >
-              <span className="text-[10px] md:text-xs font-bold uppercase tracking-wider">Record Offering</span>
-              <FileText className="w-4 h-4 text-gold-400" />
-            </Link>
-          </div>
-        )}
-        <button 
-          onClick={() => setFabOpen(!fabOpen)}
-          className={`bg-gold-500 hover:bg-gold-600 text-midnight-950 w-12 h-12 md:w-14 md:h-14 rounded-full flex items-center justify-center shadow-[0_0_20px_rgba(251,191,36,0.3)] transition-transform duration-300 ${fabOpen ? 'rotate-45' : ''}`}
-        >
-          <Plus className="w-6 h-6 md:w-7 md:h-7" />
-        </button>
-      </div>
+      {(permissions.canWriteMembers || permissions.canWriteAccounting) && (
+        <div className="fixed bottom-6 right-6 md:bottom-8 md:right-8 z-50 flex flex-col items-end gap-3">
+          {fabOpen && (
+            <div className="flex flex-col items-end gap-3 animate-in fade-in slide-in-from-bottom-5 duration-200">
+              {permissions.canWriteMembers && (
+                <Link
+                  to="/members?add=true"
+                  className="flex items-center gap-2 bg-midnight-800 hover:bg-midnight-700 text-white px-4 py-2 rounded-xl shadow-xl border border-midnight-700 transition cursor-pointer"
+                  onClick={() => setFabOpen(false)}
+                >
+                  <span className="text-[10px] md:text-xs font-bold uppercase tracking-wider">Add Member</span>
+                  <UserPlus className="w-4 h-4 text-blue-400" />
+                </Link>
+              )}
+              {permissions.canWriteAccounting && (
+                <Link
+                  to="/accounting?add=true"
+                  className="flex items-center gap-2 bg-midnight-800 hover:bg-midnight-700 text-white px-4 py-2 rounded-xl shadow-xl border border-midnight-700 transition cursor-pointer"
+                  onClick={() => setFabOpen(false)}
+                >
+                  <span className="text-[10px] md:text-xs font-bold uppercase tracking-wider">Record Offering</span>
+                  <FileText className="w-4 h-4 text-gold-400" />
+                </Link>
+              )}
+            </div>
+          )}
+          <button
+            onClick={() => setFabOpen(!fabOpen)}
+            className={`bg-gold-500 hover:bg-gold-600 text-midnight-950 w-12 h-12 md:w-14 md:h-14 rounded-full flex items-center justify-center shadow-[0_0_20px_rgba(251,191,36,0.3)] transition-transform duration-300 ${fabOpen ? 'rotate-45' : ''}`}
+          >
+            <Plus className="w-6 h-6 md:w-7 md:h-7" />
+          </button>
+        </div>
+      )}
 
     </div>
   );

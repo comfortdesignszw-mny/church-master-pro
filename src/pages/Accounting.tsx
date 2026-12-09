@@ -1,12 +1,13 @@
 import React, { useState, useEffect } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db, type Transaction } from "@/db";
-import { ArrowDownRight, ArrowUpRight, Plus, Wallet, Download, FileSpreadsheet } from "lucide-react";
+import { ArrowDownRight, ArrowUpRight, Plus, Wallet, Download, FileSpreadsheet, Lock } from "lucide-react";
 import { format } from "date-fns";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
 import { useSearchParams } from "react-router-dom";
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from 'recharts';
+import { useAuth } from "@/lib/auth";
 
 const DEFAULT_INCOME_CATEGORIES = [
   "Charity Contributions",
@@ -24,6 +25,7 @@ const DEFAULT_EXPENSE_CATEGORIES = [
 ];
 
 export function Accounting() {
+  const { permissions } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const transactions = useLiveQuery(() => db.transactions.orderBy('date').reverse().toArray()) || [];
   const events = useLiveQuery(() => db.events.toArray()) || [];
@@ -60,10 +62,12 @@ export function Accounting() {
 
   useEffect(() => {
     if (searchParams.get('add') === 'true') {
-      setShowAddForm(true);
+      if (permissions.canWriteAccounting) {
+        setShowAddForm(true);
+      }
       setSearchParams({});
     }
-  }, [searchParams, setSearchParams]);
+  }, [searchParams, setSearchParams, permissions.canWriteAccounting]);
 
   const totalIncome = transactions.filter(t => t.type === 'income').reduce((sum, t) => sum + t.amount, 0);
   const totalExpense = transactions.filter(t => t.type === 'expense').reduce((sum, t) => sum + t.amount, 0);
@@ -340,6 +344,7 @@ export function Accounting() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!permissions.canWriteAccounting) return;
     try {
       let finalMemberId: number | null = null;
       if (activeTab === 'income') {
@@ -413,13 +418,20 @@ export function Accounting() {
     <div className="space-y-4 md:space-y-8 pb-12">
       <div className="flex sm:items-center justify-between flex-col sm:flex-row gap-4">
         <div>
-          <h2 className="text-xl md:text-2xl font-display font-bold text-slate-100">Accounting & Treasury</h2>
+          <div className="flex items-center gap-2">
+            <h2 className="text-xl md:text-2xl font-display font-bold text-slate-100">Accounting & Treasury</h2>
+            {!permissions.canWriteAccounting && (
+              <span className="text-[10px] bg-slate-800 border border-slate-700 text-slate-400 px-2 py-0.5 rounded-full font-bold inline-flex items-center gap-1">
+                <Lock className="w-2.5 h-2.5" /> Read-Only
+              </span>
+            )}
+          </div>
           <p className="mt-1 text-xs md:text-sm text-slate-400">Manage church funds, incoming offerings, and expenses.</p>
         </div>
-        
+
         {viewMode === 'ledger' && (
           <div className="flex flex-wrap gap-2 md:gap-2.5">
-            <button 
+            <button
               disabled={transactions.length === 0}
               onClick={generatePDF}
               className="inline-flex items-center gap-1.5 md:gap-2 bg-midnight-800 hover:bg-midnight-700 text-slate-200 px-3 py-1.5 md:px-4 md:py-2 rounded-md font-medium text-xs md:text-sm transition flex-1 sm:flex-none justify-center disabled:opacity-50"
@@ -427,7 +439,7 @@ export function Accounting() {
               <Download className="w-3.5 h-3.5 md:w-4 md:h-4 text-blue-400 shrink-0" />
               <span className="truncate">Export PDF</span>
             </button>
-            <button 
+            <button
               disabled={transactions.length === 0}
               onClick={generateCSV}
               className="inline-flex items-center gap-1.5 md:gap-2 bg-midnight-800 hover:bg-midnight-700 text-slate-200 px-3 py-1.5 md:px-4 md:py-2 rounded-md font-medium text-xs md:text-sm transition flex-1 sm:flex-none justify-center disabled:opacity-50"
@@ -435,13 +447,15 @@ export function Accounting() {
               <FileSpreadsheet className="w-3.5 h-3.5 md:w-4 md:h-4 text-emerald-400 shrink-0" />
               <span className="truncate">Export CSV</span>
             </button>
-            <button 
-              onClick={() => setShowAddForm(!showAddForm)}
-              className="w-full sm:w-auto inline-flex justify-center items-center gap-1.5 md:gap-2 bg-gold-500 hover:bg-gold-600 text-midnight-950 px-3 py-1.5 md:px-4 md:py-2 rounded-md font-bold text-xs md:text-sm transition shadow-[0_0_15px_rgba(251,191,36,0.15)] col-span-2 mt-2 sm:mt-0"
-            >
-              <Plus className="w-3.5 h-3.5 md:w-4 md:h-4 shrink-0" />
-              <span>{showAddForm ? 'Close Form' : 'New Transaction'}</span>
-            </button>
+            {permissions.canWriteAccounting && (
+              <button
+                onClick={() => setShowAddForm(!showAddForm)}
+                className="w-full sm:w-auto inline-flex justify-center items-center gap-1.5 md:gap-2 bg-gold-500 hover:bg-gold-600 text-midnight-950 px-3 py-1.5 md:px-4 md:py-2 rounded-md font-bold text-xs md:text-sm transition shadow-[0_0_15px_rgba(251,191,36,0.15)] col-span-2 mt-2 sm:mt-0"
+              >
+                <Plus className="w-3.5 h-3.5 md:w-4 md:h-4 shrink-0" />
+                <span>{showAddForm ? 'Close Form' : 'New Transaction'}</span>
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -742,7 +756,7 @@ export function Accounting() {
         </div>
       </div>
 
-      {showAddForm && (
+      {showAddForm && permissions.canWriteAccounting && (
         <div className="fixed inset-0 z-50 flex justify-center items-center p-4 bg-midnight-950/80 backdrop-blur-sm animate-in fade-in duration-200">
           <div className="bg-midnight-900 border border-midnight-700 rounded-xl overflow-hidden shadow-2xl relative w-full max-w-2xl max-h-[90vh] overflow-y-auto">
             <button 

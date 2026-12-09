@@ -1,12 +1,14 @@
 import React, { useState, useEffect, useMemo } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db, type Member } from "@/db";
-import { Download, Plus, FileSpreadsheet, Edit2, Trash2, Share2, CircleAlert, CheckCircle2, Search, Upload, Contact } from "lucide-react";
+import { Download, Plus, FileSpreadsheet, Edit2, Trash2, Share2, CheckCircle2, Search, Upload, Contact, Lock } from "lucide-react";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
 import { useSearchParams } from "react-router-dom";
+import { useAuth } from "@/lib/auth";
 
 export function Members() {
+  const { permissions } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const membersData = useLiveQuery(() => db.members.toArray()) || [];
   const churchSettings = useLiveQuery(() => db.settings_church.toCollection().last());
@@ -30,11 +32,13 @@ export function Members() {
 
   useEffect(() => {
     if (searchParams.get('add') === 'true') {
-      setShowAddForm(true);
+      if (permissions.canWriteMembers) {
+        setShowAddForm(true);
+      }
       // Clean up URL parameter
       setSearchParams({});
     }
-  }, [searchParams, setSearchParams]);
+  }, [searchParams, setSearchParams, permissions.canWriteMembers]);
 
   // Filter members dynamically
   const members = useMemo(() => {
@@ -57,6 +61,7 @@ export function Members() {
   };
 
   const handleEditClick = (member: Member) => {
+    if (!permissions.canWriteMembers) return;
     setEditingMember(member);
     setForm({
       fullName: member.fullName,
@@ -72,7 +77,7 @@ export function Members() {
   };
 
   const handleDeleteClick = async (member: Member) => {
-    if (!member.id) return;
+    if (!permissions.canWriteMembers || !member.id) return;
     const confirmWipe = window.confirm(`Are you sure you want to remove ${member.fullName} from the register?`);
     if (confirmWipe) {
       try {
@@ -111,6 +116,7 @@ export function Members() {
   const fileInputRef = React.useRef<HTMLInputElement>(null);
 
   const handleBulkImport = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!permissions.canWriteMembers) return;
     const file = e.target.files?.[0];
     if (!file) return;
 
@@ -201,6 +207,7 @@ export function Members() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!permissions.canWriteMembers) return;
     try {
       if (editingMember && editingMember.id) {
         await db.members.update(editingMember.id, form);
@@ -477,49 +484,62 @@ export function Members() {
 
       <div className="flex sm:items-center justify-between flex-col sm:flex-row gap-4">
         <div>
-          <h2 className="text-xl md:text-2xl font-display font-bold text-slate-100">Church Register</h2>
+          <div className="flex items-center gap-2">
+            <h2 className="text-xl md:text-2xl font-display font-bold text-slate-100">Church Register</h2>
+            {!permissions.canWriteMembers && (
+              <span className="text-[10px] bg-slate-800 border border-slate-700 text-slate-400 px-2 py-0.5 rounded-full font-bold inline-flex items-center gap-1">
+                <Lock className="w-2.5 h-2.5" /> Read-Only
+              </span>
+            )}
+          </div>
           <p className="mt-1 text-xs md:text-sm text-slate-400">Manage member records, credentials, and contributions.</p>
         </div>
         <div className="flex flex-wrap gap-2 md:gap-2.5">
-          <input 
-            type="file" 
-            accept=".csv" 
-            ref={fileInputRef} 
-            className="hidden" 
-            onChange={handleBulkImport} 
-          />
-          <button 
-            onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 md:gap-2 bg-midnight-800 hover:bg-midnight-700 text-slate-200 px-3 py-1.5 md:px-4 md:py-2 rounded-md font-medium text-xs md:text-sm transition flex-1 sm:flex-none justify-center"
-          >
-            <Upload className="w-3.5 h-3.5 md:w-4 md:h-4 text-purple-400 shrink-0" />
-            <span className="truncate">Bulk Import CSV</span>
-          </button>
-          <button 
+          {permissions.canWriteMembers && (
+            <>
+              <input
+                type="file"
+                accept=".csv"
+                ref={fileInputRef}
+                className="hidden"
+                onChange={handleBulkImport}
+              />
+              <button
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 md:gap-2 bg-midnight-800 hover:bg-midnight-700 text-slate-200 px-3 py-1.5 md:px-4 md:py-2 rounded-md font-medium text-xs md:text-sm transition flex-1 sm:flex-none justify-center"
+              >
+                <Upload className="w-3.5 h-3.5 md:w-4 md:h-4 text-purple-400 shrink-0" />
+                <span className="truncate">Bulk Import CSV</span>
+              </button>
+            </>
+          )}
+          <button
             onClick={generatePDF}
             className="inline-flex items-center gap-1.5 md:gap-2 bg-midnight-800 hover:bg-midnight-700 text-slate-200 px-3 py-1.5 md:px-4 md:py-2 rounded-md font-medium text-xs md:text-sm transition flex-1 sm:flex-none justify-center"
           >
             <Download className="w-3.5 h-3.5 md:w-4 md:h-4 text-blue-400 shrink-0" />
             <span className="truncate">Export PDF</span>
           </button>
-          <button 
+          <button
             onClick={generateCSV}
             className="inline-flex items-center gap-1.5 md:gap-2 bg-midnight-800 hover:bg-midnight-700 text-slate-200 px-3 py-1.5 md:px-4 md:py-2 rounded-md font-medium text-xs md:text-sm transition flex-1 sm:flex-none justify-center"
           >
             <FileSpreadsheet className="w-3.5 h-3.5 md:w-4 md:h-4 text-emerald-400 shrink-0" />
             <span className="truncate">Export CSV</span>
           </button>
-          <button 
-            onClick={() => {
-              setEditingMember(null);
-              setForm({ fullName: "", position: "", gender: "Male", group: "Adult", phone: "", email: "", address: "" });
-              setShowAddForm(!showAddForm);
-            }}
-            className="inline-flex items-center justify-center gap-1.5 md:gap-2 bg-gold-500 hover:bg-gold-600 text-midnight-950 px-3 py-1.5 md:px-4 md:py-2 rounded-md font-bold text-xs md:text-sm transition shadow-[0_0_15px_rgba(251,191,36,0.15)] col-span-2 sm:col-span-1 w-full sm:w-auto mt-2 sm:mt-0"
-          >
-            <Plus className="w-4 h-4 shrink-0" />
-            <span>{showAddForm && !editingMember ? "Close Form" : "Add Member"}</span>
-          </button>
+          {permissions.canWriteMembers && (
+            <button
+              onClick={() => {
+                setEditingMember(null);
+                setForm({ fullName: "", position: "", gender: "Male", group: "Adult", phone: "", email: "", address: "" });
+                setShowAddForm(!showAddForm);
+              }}
+              className="inline-flex items-center justify-center gap-1.5 md:gap-2 bg-gold-500 hover:bg-gold-600 text-midnight-950 px-3 py-1.5 md:px-4 md:py-2 rounded-md font-bold text-xs md:text-sm transition shadow-[0_0_15px_rgba(251,191,36,0.15)] col-span-2 sm:col-span-1 w-full sm:w-auto mt-2 sm:mt-0"
+            >
+              <Plus className="w-4 h-4 shrink-0" />
+              <span>{showAddForm && !editingMember ? "Close Form" : "Add Member"}</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -538,7 +558,7 @@ export function Members() {
         </div>
       </div>
 
-      {showAddForm && (
+      {showAddForm && permissions.canWriteMembers && (
         <div className="bg-midnight-900 border border-midnight-800 rounded-xl p-4 md:p-6 neon-glow animate-in fade-in duration-200">
           <div className="flex justify-between items-center mb-4 md:mb-6">
             <h3 className="text-base md:text-lg font-bold text-white">
@@ -655,15 +675,17 @@ export function Members() {
                     <td className="px-6 py-4 text-xs font-mono">{member.phone || member.email || '-'}</td>
                     <td className="px-6 py-4 text-center">
                       <div className="flex items-center justify-center gap-2">
-                        <button 
-                          onClick={() => handleEditClick(member)}
-                          className="p-1 px-2.5 rounded bg-midnight-950 hover:bg-blue-600/10 text-blue-400 hover:text-blue-300 border border-midnight-800 hover:border-blue-500/20 text-xs flex items-center gap-1 transition"
-                          title="Edit Info"
-                        >
-                          <Edit2 className="w-3.5 h-3.5" />
-                          <span>Edit</span>
-                        </button>
-                        <button 
+                        {permissions.canWriteMembers && (
+                          <button
+                            onClick={() => handleEditClick(member)}
+                            className="p-1 px-2.5 rounded bg-midnight-950 hover:bg-blue-600/10 text-blue-400 hover:text-blue-300 border border-midnight-800 hover:border-blue-500/20 text-xs flex items-center gap-1 transition"
+                            title="Edit Info"
+                          >
+                            <Edit2 className="w-3.5 h-3.5" />
+                            <span>Edit</span>
+                          </button>
+                        )}
+                        <button
                           onClick={() => handleShareClick(member)}
                           className="p-1 px-2.5 rounded bg-midnight-950 hover:bg-slate-800 text-slate-400 hover:text-slate-200 border border-midnight-800 text-xs flex items-center gap-1 transition"
                           title="Share / Copy"
@@ -671,14 +693,16 @@ export function Members() {
                           <Share2 className="w-3.5 h-3.5" />
                           <span>Share</span>
                         </button>
-                        <button 
-                          onClick={() => handleDeleteClick(member)}
-                          className="p-1 px-2.5 rounded bg-midnight-950 hover:bg-rose-650/10 text-rose-500 hover:text-rose-400 border border-midnight-800 hover:border-rose-500/25 text-xs flex items-center gap-1 transition"
-                          title="Delete"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          <span>Delete</span>
-                        </button>
+                        {permissions.canWriteMembers && (
+                          <button
+                            onClick={() => handleDeleteClick(member)}
+                            className="p-1 px-2.5 rounded bg-midnight-950 hover:bg-rose-650/10 text-rose-500 hover:text-rose-400 border border-midnight-800 hover:border-rose-500/25 text-xs flex items-center gap-1 transition"
+                            title="Delete"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Delete</span>
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>

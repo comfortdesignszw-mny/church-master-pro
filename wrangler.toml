@@ -1,0 +1,8 @@
+name = "church-master-pro"
+compatibility_date = "2026-01-01"
+pages_build_output_dir = "dist"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "church-master-pro"
+database_id = "14261a7e-4fab-4853-8dc9-68708d34ce18"

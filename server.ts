@@ -1,0 +1,201 @@
+import 'dotenv/config';
+import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import {
+  handleApiRequest,
+  type D1DatabaseLike,
+  type D1PreparedStatementLike
+} from './server/core.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const D1_DATABASE_ID =
+  process.env.CLOUDFLARE_D1_DATABASE_ID || '14261a7e-4fab-4853-8dc9-68708d34ce18';
+
+function createLocalSqliteAdapter(dbFilePath: string): D1DatabaseLike {
+  const dir = path.dirname(dbFilePath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const sqlite = new DatabaseSync(dbFilePath);
+  sqlite.exec('PRAGMA journal_mode = WAL;');
+
+  const buildStatement = (query: string, boundValues: unknown[]): D1PreparedStatementLike => ({
+    bind(...values: unknown[]) {
+      return buildStatement(query, values);
+    },
+    async first<T = Record<string, unknown>>(colName?: string): Promise<T | null> {
+      const stmt = sqlite.prepare(query);
+      const row = stmt.get(...(boundValues as any[])) as Record<string, unknown> | undefined;
+      if (!row) return null;
+      if (colName) {
+        return (row[colName] as T) ?? null;
+      }
+      return row as T;
+    },
+    async all<T = Record<string, unknown>>(): Promise<{ results: T[] }> {
+      const stmt = sqlite.prepare(query);
+      const rows = stmt.all(...(boundValues as any[])) as T[];
+      return { results: rows };
+    },
+    async run(): Promise<{ success: boolean; meta?: Record<string, unknown> }> {
+      const stmt = sqlite.prepare(query);
+      const info = stmt.run(...(boundValues as any[]));
+      return {
+        success: true,
+        meta: {
+          changes: Number(info.changes),
+          last_row_id: Number(info.lastInsertRowid)
+        }
+      };
+    }
+  });
+
+  return {
+    prepare(query: string) {
+      return buildStatement(query, []);
+    }
+  };
+}
+
+function createCloudflareD1HttpAdapter(accountId: string, apiToken: string, databaseId: string): D1DatabaseLike {
+  const endpoint = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/d1/database/${encodeURIComponent(databaseId)}/query`;
+
+  const executeQuery = async <T = Record<string, unknown>>(sql: string, params: unknown[]) => {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ sql, params })
+    });
+    const json = (await res.json()) as {
+      success: boolean;
+      errors?: Array<{ message: string }>;
+      result?: Array<{ results: T[]; success: boolean; meta?: Record<string, unknown> }>;
+    };
+    if (!res.ok || !json.success) {
+      const errMsg = json.errors?.map(e => e.message).join('; ') || `D1 HTTP error ${res.status}`;
+      throw new Error(errMsg);
+    }
+    const firstResult = json.result?.[0] || { results: [], success: true, meta: {} };
+    return firstResult;
+  };
+
+  const buildStatement = (query: string, boundValues: unknown[]): D1PreparedStatementLike => ({
+    bind(...values: unknown[]) {
+      return buildStatement(query, values);
+    },
+    async first<T = Record<string, unknown>>(colName?: string): Promise<T | null> {
+      const res = await executeQuery<Record<string, unknown>>(query, boundValues);
+      const row = res.results?.[0];
+      if (!row) return null;
+      if (colName) return (row[colName] as T) ?? null;
+      return row as T;
+    },
+    async all<T = Record<string, unknown>>(): Promise<{ results: T[] }> {
+      const res = await executeQuery<T>(query, boundValues);
+      return { results: res.results || [] };
+    },
+    async run(): Promise<{ success: boolean; meta?: Record<string, unknown> }> {
+      const res = await executeQuery(query, boundValues);
+      return { success: res.success, meta: res.meta };
+    }
+  });
+
+  return {
+    prepare(query: string) {
+      return buildStatement(query, []);
+    }
+  };
+}
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.raw({ type: '*/*', limit: '10mb' }));
+
+  const cfAccountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
+  const cfApiToken = process.env.CLOUDFLARE_API_TOKEN?.trim();
+
+  const useCloudflareHttp = Boolean(cfAccountId && cfApiToken);
+  const dbAdapter = useCloudflareHttp
+    ? createCloudflareD1HttpAdapter(cfAccountId!, cfApiToken!, D1_DATABASE_ID)
+    : createLocalSqliteAdapter(path.resolve(__dirname, 'data', 'church-master-pro.sqlite'));
+
+  const engine = useCloudflareHttp ? 'cloudflare-d1-http' : 'sqlite-local';
+  console.log(`[Church Master Pro Server] Database engine: ${engine} (D1 ID: ${D1_DATABASE_ID})`);
+
+  // Route all /api/* requests through the unified Cloudflare D1-compatible API core
+  app.all('/api/*', async (req, res) => {
+    try {
+      const protocol = req.protocol || 'http';
+      const host = req.get('host') || 'localhost:3000';
+      const fullUrl = `${protocol}://${host}${req.originalUrl}`;
+
+      const headers = new Headers();
+      for (const [key, value] of Object.entries(req.headers)) {
+        if (typeof value === 'string') {
+          headers.set(key, value);
+        } else if (Array.isArray(value)) {
+          headers.set(key, value.join(', '));
+        }
+      }
+
+      const hasBody = !['GET', 'HEAD'].includes(req.method.toUpperCase());
+      const bodyBuffer = hasBody && Buffer.isBuffer(req.body) ? new Uint8Array(req.body) : undefined;
+
+      const webRequest = new Request(fullUrl, {
+        method: req.method,
+        headers,
+        body: bodyBuffer
+      });
+
+      const webResponse = await handleApiRequest(webRequest, {
+        db: dbAdapter,
+        engine,
+        sessionSecret: process.env.SESSION_SECRET
+      });
+
+      res.status(webResponse.status);
+      webResponse.headers.forEach((val, key) => {
+        res.setHeader(key, val);
+      });
+      const respBuf = Buffer.from(await webResponse.arrayBuffer());
+      res.send(respBuf);
+    } catch (err) {
+      console.error('[Express /api error]', err);
+      res.status(500).json({ error: 'Internal server error' });
+    }
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa'
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir, { maxAge: '1d' }));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const port = Number(process.env.PORT) || 3000;
+  app.listen(port, '0.0.0.0', () => {
+    console.log(`[Church Master Pro Server] Listening on http://0.0.0.0:${port}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start Church Master Pro server:', err);
+  process.exit(1);
+});

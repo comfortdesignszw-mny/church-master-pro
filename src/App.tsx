@@ -11,6 +11,7 @@ import { Events } from "./pages/Events";
 import { Accounting } from "./pages/Accounting";
 import { Settings } from "./pages/Settings";
 import { BibleStudy } from "./pages/BibleStudy";
+import { AuthProvider } from "./lib/auth";
 
 const router = createBrowserRouter([
   {
@@ -28,5 +29,9 @@ const router = createBrowserRouter([
 ]);
 
 export default function App() {
-  return <RouterProvider router={router} />;
+  return (
+    <AuthProvider>
+      <RouterProvider router={router} />
+    </AuthProvider>
+  );
 }

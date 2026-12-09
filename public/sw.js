@@ -1,5 +1,5 @@
 // 100% Offline Standalone PWA Service Worker for Church Master Pro
-const CACHE_NAME = "church-master-v2026.4";
+const CACHE_NAME = "church-master-v2026.5";
 const CORE_SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -46,13 +46,14 @@ self.addEventListener("activate", (event) => {
   );
 });
 
-// Fetch Interceptor: 100% Offline-First for App Shell, Bundles, and Navigation
+// Fetch Interceptor: 100% Offline-First for App Shell, Bundles, and Navigation (Network-Only for /api/)
 self.addEventListener("fetch", (event) => {
   const request = event.request;
   const url = new URL(request.url);
 
-  // Ignore non-GET requests, dev websockets, and chrome extensions
+  // Never intercept API calls, non-GET requests, dev websockets, or chrome extensions
   if (
+    url.pathname.startsWith("/api/") ||
     request.method !== "GET" ||
     url.protocol === "chrome-extension:" ||
     url.href.includes("ws://") ||
@@ -65,9 +66,7 @@ self.addEventListener("fetch", (event) => {
   if (request.mode === "navigate") {
     event.respondWith(
       caches.match("/index.html").then((cachedIndex) => {
-        // If we have cached index.html, return it immediately for instant 0ms offline startup
         if (cachedIndex) {
-          // Revalidate in the background if network is available
           fetch(request).then((networkRes) => {
             if (networkRes && networkRes.status === 200) {
               caches.open(CACHE_NAME).then((cache) => cache.put("/index.html", networkRes));
@@ -77,7 +76,6 @@ self.addEventListener("fetch", (event) => {
           return cachedIndex;
         }
 
-        // Otherwise fetch from network and cache
         return fetch(request)
           .then((networkResponse) => {
             if (networkResponse && networkResponse.status === 200) {
@@ -94,14 +92,15 @@ self.addEventListener("fetch", (event) => {
 
   // 2. Static Assets (Scripts, CSS, Images, Icons, Bundles) - Cache-First Strategy
   const isStaticAsset = (
-    url.origin === self.location.origin ||
     url.pathname.endsWith(".js") ||
     url.pathname.endsWith(".css") ||
     url.pathname.endsWith(".jpg") ||
     url.pathname.endsWith(".png") ||
+    url.pathname.endsWith(".ico") ||
     url.pathname.endsWith(".svg") ||
     url.pathname.endsWith(".woff2") ||
     url.pathname.endsWith(".woff") ||
+    url.pathname.endsWith(".json") ||
     url.pathname.startsWith("/assets/")
   );
 

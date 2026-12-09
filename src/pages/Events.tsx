@@ -1,10 +1,12 @@
 import React, { useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db, type ChurchEvent } from "@/db";
-import { Calendar as CalendarIcon, Clock, MapPin, Plus, Bell, BellRing, Edit2, Trash2, Share2, ChevronLeft, ChevronRight, Info, Users, Check, X, ClipboardCheck } from "lucide-react";
+import { Calendar as CalendarIcon, Clock, MapPin, Plus, Bell, BellRing, Edit2, Trash2, Share2, ChevronLeft, ChevronRight, Info, Check, X, Lock } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
+import { useAuth } from "@/lib/auth";
 
 export function Events() {
+  const { permissions } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const highlightEventId = searchParams.get('eventId');
 
@@ -34,6 +36,7 @@ export function Events() {
 
   // Day Cell click listener to open addition form pre-selected with clicked date
   const handleCellClick = (dateStr: string) => {
+    if (!permissions.canWriteEvents) return;
     setForm({
       name: "International Lord's Super",
       venue: "",
@@ -153,7 +156,7 @@ export function Events() {
   ];
 
   const toggleReminder = async (event: ChurchEvent & { reminderSet?: boolean }) => {
-    if (!event.id) return;
+    if (!permissions.canWriteEvents || !event.id) return;
     try {
       const newState = !event.reminderSet;
       await db.events.update(event.id, { reminderSet: newState });
@@ -181,6 +184,7 @@ export function Events() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!permissions.canWriteEvents) return;
     try {
       const finalEventName = nameOption === "Other" ? customName.trim() : nameOption;
       if (!finalEventName) {
@@ -213,6 +217,7 @@ export function Events() {
   };
 
   const handleEditEvent = (event: ChurchEvent) => {
+    if (!permissions.canWriteEvents) return;
     if (eventPresets.includes(event.name)) {
       setNameOption(event.name);
       setCustomName("");
@@ -236,7 +241,7 @@ export function Events() {
   };
 
   const handleDeleteEvent = async (id?: number) => {
-    if (!id) return;
+    if (!permissions.canWriteEvents || !id) return;
     if (window.confirm("Are you sure you want to delete this event? All associated records will be lost.")) {
       await db.events.delete(id);
     }
@@ -284,26 +289,35 @@ Please join us!`;
     <div className="space-y-8">
        <div className="flex sm:items-center justify-between flex-col sm:flex-row gap-4">
         <div>
-          <h2 className="text-xl md:text-2xl font-display font-bold text-slate-100">Events Management</h2>
+          <div className="flex items-center gap-2">
+            <h2 className="text-xl md:text-2xl font-display font-bold text-slate-100">Events Management</h2>
+            {!permissions.canWriteEvents && (
+              <span className="text-[10px] bg-slate-800 border border-slate-700 text-slate-400 px-2 py-0.5 rounded-full font-bold inline-flex items-center gap-1">
+                <Lock className="w-2.5 h-2.5" /> Read-Only
+              </span>
+            )}
+          </div>
           <p className="mt-1 text-xs md:text-sm text-slate-400">Plan upcoming church gatherings and targets.</p>
         </div>
-        <div>
-          <button 
-            onClick={() => {
-              setEventsFormMode('add');
-              setForm({ name: "International Lord's Super", venue: "", date: "", endDate: "", time: "", expectedContribution: 0, category: "Service" });
-              setNameOption("International Lord's Super");
-              setShowAddForm(!showAddForm);
-            }}
-            className="w-full sm:w-auto inline-flex justify-center items-center gap-1.5 md:gap-2 bg-gold-500 hover:bg-gold-600 text-midnight-950 px-3 py-1.5 md:px-4 md:py-2 rounded-md font-bold text-xs md:text-sm transition shadow-[0_0_15px_rgba(251,191,36,0.15)]"
-          >
-            <Plus className="w-3.5 h-3.5 md:w-4 md:h-4 shrink-0" />
-            <span>Create Event</span>
-          </button>
-        </div>
+        {permissions.canWriteEvents && (
+          <div>
+            <button
+              onClick={() => {
+                setEventsFormMode('add');
+                setForm({ name: "International Lord's Super", venue: "", date: "", endDate: "", time: "", expectedContribution: 0, category: "Service" });
+                setNameOption("International Lord's Super");
+                setShowAddForm(!showAddForm);
+              }}
+              className="w-full sm:w-auto inline-flex justify-center items-center gap-1.5 md:gap-2 bg-gold-500 hover:bg-gold-600 text-midnight-950 px-3 py-1.5 md:px-4 md:py-2 rounded-md font-bold text-xs md:text-sm transition shadow-[0_0_15px_rgba(251,191,36,0.15)]"
+            >
+              <Plus className="w-3.5 h-3.5 md:w-4 md:h-4 shrink-0" />
+              <span>Create Event</span>
+            </button>
+          </div>
+        )}
       </div>
 
-      {showAddForm && (
+      {showAddForm && permissions.canWriteEvents && (
         <div className="bg-midnight-900 border border-midnight-800 rounded-xl p-4 md:p-6 animate-in fade-in slide-in-from-top-4 neon-glow">
           <h3 className="text-base md:text-lg font-bold text-slate-200 mb-4 md:mb-6">{eventsFormMode === 'edit' ? 'Edit Event Details' : 'New Event Details'}</h3>
           <form onSubmit={handleSubmit} className="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6">
@@ -439,38 +453,42 @@ Please join us!`;
                   </div>
                 </div>
                 <div className="flex items-center gap-1">
-                  <button 
+                  <button
                     onClick={() => handleShareEvent(event)}
                     className="p-2 rounded-full bg-midnight-800 border-midnight-700 text-blue-400 hover:bg-blue-500/20 hover:text-blue-300 transition-colors"
                     title="Share Event"
                   >
                     <Share2 className="w-4 h-4" />
                   </button>
-                  <button 
-                    onClick={() => handleEditEvent(event)}
-                    className="p-2 rounded-full bg-midnight-800 border-midnight-700 text-slate-400 hover:bg-midnight-700 hover:text-white transition-colors"
-                    title="Edit Event"
-                  >
-                    <Edit2 className="w-4 h-4" />
-                  </button>
-                  <button 
-                    onClick={() => toggleReminder(event as any)}
-                    className={`p-2 rounded-full border transition-colors shrink-0 ${
-                      (event as any).reminderSet 
-                        ? 'bg-blue-500/10 border-blue-500/30 text-blue-400 hover:bg-blue-500/20' 
-                        : 'bg-midnight-800 border-midnight-700 text-slate-500 hover:text-slate-300 hover:bg-midnight-700'
-                    }`}
-                    title={(event as any).reminderSet ? 'Reminder Set' : 'Set Reminder'}
-                  >
-                    {(event as any).reminderSet ? <BellRing className="w-4 h-4 animate-pulse" /> : <Bell className="w-4 h-4" />}
-                  </button>
-                  <button 
-                    onClick={() => handleDeleteEvent(event.id)}
-                    className="p-2 rounded-full bg-midnight-800 border-midnight-700 text-red-500 hover:bg-red-500/20 hover:text-red-400 transition-colors shrink-0 ml-1"
-                    title="Delete Event"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
+                  {permissions.canWriteEvents && (
+                    <>
+                      <button
+                        onClick={() => handleEditEvent(event)}
+                        className="p-2 rounded-full bg-midnight-800 border-midnight-700 text-slate-400 hover:bg-midnight-700 hover:text-white transition-colors"
+                        title="Edit Event"
+                      >
+                        <Edit2 className="w-4 h-4" />
+                      </button>
+                      <button
+                        onClick={() => toggleReminder(event as any)}
+                        className={`p-2 rounded-full border transition-colors shrink-0 ${
+                          (event as any).reminderSet
+                            ? 'bg-blue-500/10 border-blue-500/30 text-blue-400 hover:bg-blue-500/20'
+                            : 'bg-midnight-800 border-midnight-700 text-slate-500 hover:text-slate-300 hover:bg-midnight-700'
+                        }`}
+                        title={(event as any).reminderSet ? 'Reminder Set' : 'Set Reminder'}
+                      >
+                        {(event as any).reminderSet ? <BellRing className="w-4 h-4 animate-pulse" /> : <Bell className="w-4 h-4" />}
+                      </button>
+                      <button
+                        onClick={() => handleDeleteEvent(event.id)}
+                        className="p-2 rounded-full bg-midnight-800 border-midnight-700 text-red-500 hover:bg-red-500/20 hover:text-red-400 transition-colors shrink-0 ml-1"
+                        title="Delete Event"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
               
@@ -606,9 +624,11 @@ Please join us!`;
                       }`}>
                         {cell.day}
                       </span>
-                      <span className="text-[8px] text-slate-500 opacity-0 group-hover:opacity-100 transition-opacity font-mono font-bold">
-                        + Add
-                      </span>
+                      {permissions.canWriteEvents && (
+                        <span className="text-[8px] text-slate-500 opacity-0 group-hover:opacity-100 transition-opacity font-mono font-bold">
+                          + Add
+                        </span>
+                      )}
                     </div>
 
                     <div className="space-y-1 mt-2 flex-1 overflow-y-auto custom-scrollbar max-h-[50px] md:max-h-[80px]">
@@ -661,6 +681,7 @@ Please join us!`;
           .reduce((sum, t) => sum + t.amount, 0);
 
         const handleStatusToggle = async (memberId: number, currentStatus?: 'Attending' | 'Maybe' | 'Declined') => {
+          if (!permissions.canWriteEvents) return;
           const statusOrder: ('Attending' | 'Maybe' | 'Declined' | undefined)[] = ['Attending', 'Maybe', 'Declined', undefined];
           const nextIdx = (statusOrder.indexOf(currentStatus) + 1) % statusOrder.length;
           const nextStatus = statusOrder[nextIdx];
@@ -770,9 +791,10 @@ Please join us!`;
 
                             <button
                               type="button"
+                              disabled={!permissions.canWriteEvents}
                               onClick={() => handleStatusToggle(mId, status)}
-                              className={`px-3 py-1 md:py-1.5 rounded-lg text-[10px] md:text-xs font-bold transition flex items-center gap-1.5 shrink-0 select-none ${
-                                status === 'Attending' 
+                              className={`px-3 py-1 md:py-1.5 rounded-lg text-[10px] md:text-xs font-bold transition flex items-center gap-1.5 shrink-0 select-none disabled:opacity-75 disabled:cursor-default ${
+                                status === 'Attending'
                                   ? 'bg-emerald-500/10 border border-emerald-500/30 text-emerald-400'
                                   : status === 'Maybe'
                                   ? 'bg-blue-500/10 border border-blue-500/30 text-blue-400'
