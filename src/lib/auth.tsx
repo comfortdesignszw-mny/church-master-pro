@@ -158,9 +158,13 @@ function loadStoredSession(): StoredSession | null {
 
 function saveStoredSession(user: WorkspaceUser, tenant: WorkspaceTenant) {
   try {
+    const lightTenant: WorkspaceTenant = {
+      ...tenant,
+      logo: tenant.logo && tenant.logo.length < 30000 ? tenant.logo : ''
+    };
     const session: StoredSession = {
       user,
-      tenant,
+      tenant: lightTenant,
       lastActiveAt: Date.now()
     };
     localStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(session));

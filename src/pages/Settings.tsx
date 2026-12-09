@@ -101,19 +101,57 @@ export function Settings() {
     setTimeout(() => setStatusMessage(null), 4000);
   };
 
-  const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>, type: 'church' | 'personal') => {
-    const file = e.target.files?.[0];
-    if (file) {
+  const resizeAndCompressImage = (file: File, maxWidth = 200, maxHeight = 200, quality = 0.8): Promise<string> => {
+    return new Promise((resolve, reject) => {
       const reader = new FileReader();
-      reader.onloadend = () => {
-        const base64String = reader.result as string;
-        if (type === 'church') {
-          setChurchForm(prev => ({ ...prev, logo: base64String }));
-        } else {
-          setPersonalForm(prev => ({ ...prev, profileImage: base64String }));
-        }
+      reader.onload = (readerEvent) => {
+        const img = new Image();
+        img.onload = () => {
+          let width = img.width;
+          let height = img.height;
+          if (width > height) {
+            if (width > maxWidth) {
+              height = Math.round((height * maxWidth) / width);
+              width = maxWidth;
+            }
+          } else {
+            if (height > maxHeight) {
+              width = Math.round((width * maxHeight) / height);
+              height = maxHeight;
+            }
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve(readerEvent.target?.result as string || '');
+            return;
+          }
+          ctx.drawImage(img, 0, 0, width, height);
+          resolve(canvas.toDataURL('image/jpeg', quality));
+        };
+        img.onerror = () => reject(new Error('Failed to load image'));
+        img.src = readerEvent.target?.result as string;
       };
+      reader.onerror = () => reject(new Error('Failed to read file'));
       reader.readAsDataURL(file);
+    });
+  };
+
+  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>, type: 'church' | 'personal') => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const compressedBase64 = await resizeAndCompressImage(file, 200, 200, 0.8);
+      if (type === 'church') {
+        setChurchForm(prev => ({ ...prev, logo: compressedBase64 }));
+      } else {
+        setPersonalForm(prev => ({ ...prev, profileImage: compressedBase64 }));
+      }
+    } catch (err) {
+      console.error(err);
+      showNotice('error', 'Failed to process image upload.');
     }
   };
 
