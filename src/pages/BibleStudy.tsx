@@ -237,24 +237,16 @@ export function BibleStudy() {
 
       setDownloadProgress(95);
 
-      const existing = await db.bible_versions.where('versionAbbreviation').equals(versionAbbr).first();
-      if (existing?.id !== undefined) {
-        await db.bible_versions.update(existing.id, {
-          versionName: name,
-          booksData: parsedBooks,
-          updatedAt: new Date().toISOString()
-        });
-      } else {
-        await db.bible_versions.add({
-          syncId: crypto.randomUUID(),
-          versionId: versionAbbr,
-          versionAbbreviation: versionAbbr,
-          versionName: name,
-          language: "English",
-          booksData: parsedBooks,
-          updatedAt: new Date().toISOString()
-        });
-      }
+      await db.bible_versions.where('versionAbbreviation').equals(versionAbbr).delete();
+      await db.bible_versions.add({
+        syncId: crypto.randomUUID(),
+        versionId: versionAbbr,
+        versionAbbreviation: versionAbbr,
+        versionName: name,
+        language: "English",
+        booksData: parsedBooks,
+        updatedAt: new Date().toISOString()
+      });
 
       setDownloadProgress(-1);
       setSelectedVersionId(versionAbbr);
@@ -351,24 +343,16 @@ export function BibleStudy() {
 
         setDownloadProgress(95);
 
-        const existing = await db.bible_versions.where('versionAbbreviation').equals(versionAbbr).first();
-        if (existing?.id !== undefined) {
-          await db.bible_versions.update(existing.id, {
-            versionName: `${name} (Offline Backup)`,
-            booksData: fallbackBooks,
-            updatedAt: new Date().toISOString()
-          });
-        } else {
-          await db.bible_versions.add({
-            syncId: crypto.randomUUID(),
-            versionId: versionAbbr,
-            versionAbbreviation: versionAbbr,
-            versionName: `${name} (Offline Backup)`,
-            language: "English",
-            booksData: fallbackBooks,
-            updatedAt: new Date().toISOString()
-          });
-        }
+        await db.bible_versions.where('versionAbbreviation').equals(versionAbbr).delete();
+        await db.bible_versions.add({
+          syncId: crypto.randomUUID(),
+          versionId: versionAbbr,
+          versionAbbreviation: versionAbbr,
+          versionName: `${name} (Offline Backup)`,
+          language: "English",
+          booksData: fallbackBooks,
+          updatedAt: new Date().toISOString()
+        });
 
         setSelectedVersionId(versionAbbr);
         setDownloadProgress(-1);
