@@ -45,13 +45,14 @@ interface PullResponse {
     study_notes: Array<Record<string, unknown>>;
     study_topics: Array<Record<string, unknown>>;
     reading_progress: Array<Record<string, unknown>>;
+    bible_versions: Array<Record<string, unknown>>;
   };
 }
 
 let activeSyncPromise: Promise<{ ok: boolean; error?: string }> | null = null;
 
 async function upsertBySyncId(
-  table: ChurchMasterDatabase['members'] | ChurchMasterDatabase['events'] | ChurchMasterDatabase['transactions'] | ChurchMasterDatabase['settings_church'] | ChurchMasterDatabase['bible_interactions'] | ChurchMasterDatabase['study_notes'] | ChurchMasterDatabase['study_topics'] | ChurchMasterDatabase['reading_progress'],
+  table: ChurchMasterDatabase['members'] | ChurchMasterDatabase['events'] | ChurchMasterDatabase['transactions'] | ChurchMasterDatabase['settings_church'] | ChurchMasterDatabase['bible_interactions'] | ChurchMasterDatabase['study_notes'] | ChurchMasterDatabase['study_topics'] | ChurchMasterDatabase['reading_progress'] | ChurchMasterDatabase['bible_versions'],
   syncId: string,
   record: Record<string, unknown>,
   deletedAt: string | null
@@ -328,6 +329,23 @@ export async function runCloudSync(options: {
               completedVerses: Array.isArray(r.completedVerses) ? (r.completedVerses as string[]) : [],
               progressPercent: Number(r.progressPercent || 0),
               lastUpdated: String(r.lastUpdated || ''),
+              updatedAt: String(r.updatedAt || '')
+            },
+            (r.deletedAt as string | null) || null
+          );
+        }
+
+        for (const r of pulled.data.bible_versions || []) {
+          await upsertBySyncId(
+            activeDb.bible_versions,
+            String(r.syncId),
+            {
+              syncId: String(r.syncId),
+              versionId: String(r.versionId || r.versionAbbreviation || ''),
+              versionAbbreviation: String(r.versionAbbreviation || ''),
+              versionName: String(r.versionName || ''),
+              language: String(r.language || 'English'),
+              booksData: (r.booksData as Record<string, Record<string, string[]>>) || {},
               updatedAt: String(r.updatedAt || '')
             },
             (r.deletedAt as string | null) || null

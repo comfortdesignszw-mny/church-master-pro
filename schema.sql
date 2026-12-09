@@ -166,3 +166,18 @@ CREATE TABLE IF NOT EXISTS reading_progress (
 );
 
 CREATE INDEX IF NOT EXISTS idx_reading_progress_tenant_updated ON reading_progress(tenant_id, updated_at);
+
+CREATE TABLE IF NOT EXISTS bible_versions (
+  sync_id TEXT NOT NULL,
+  tenant_id TEXT NOT NULL,
+  version_id TEXT NOT NULL,
+  version_abbreviation TEXT NOT NULL,
+  version_name TEXT NOT NULL,
+  language TEXT DEFAULT 'English',
+  books_json TEXT DEFAULT '{}',
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT DEFAULT NULL,
+  PRIMARY KEY (tenant_id, sync_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_bible_versions_tenant_updated ON bible_versions(tenant_id, updated_at);

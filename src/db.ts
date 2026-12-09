@@ -8,7 +8,8 @@ export type SyncTableName =
   | 'bible_interactions'
   | 'study_notes'
   | 'study_topics'
-  | 'reading_progress';
+  | 'reading_progress'
+  | 'bible_versions';
 
 export interface Member {
   id?: number;
@@ -77,11 +78,14 @@ export interface SettingsPersonal {
 }
 
 export interface BibleVersion {
-  id: string; // e.g., "KJV" or "WEB"
+  id?: number;
+  syncId?: string;
+  updatedAt?: string;
+  versionId: string;
   versionAbbreviation: string;
   versionName: string;
   language: string;
-  booksData: Record<string, Record<string, string[]>>; // Book Name -> Chapter Number -> verses
+  booksData: Record<string, Record<string, string[]>>;
 }
 
 export interface BibleInteraction {
@@ -231,7 +235,7 @@ export class ChurchMasterDatabase extends Dexie {
   transactions!: Table<Transaction, number>;
   settings_church!: Table<SettingsChurch, number>;
   settings_personal!: Table<SettingsPersonal, number>;
-  bible_versions!: Table<BibleVersion, string>;
+  bible_versions!: Table<BibleVersion, number>;
   bible_interactions!: Table<BibleInteraction, number>;
   study_notes!: Table<StudyNote, number>;
   study_topics!: Table<StudyTopic, number>;
@@ -280,7 +284,7 @@ export class ChurchMasterDatabase extends Dexie {
       transactions: '++id, syncId, type, category, amount, eventId, memberId, date, notes',
       settings_church: '++id, syncId, name, branch, district, province, phone, address, email, venue',
       settings_personal: '++id, name, phone, email, position',
-      bible_versions: 'id, versionAbbreviation, versionName, language',
+      bible_versions: '++id, syncId, versionId, versionAbbreviation',
       bible_interactions: '++id, syncId, version, book, chapter, verse, type',
       study_notes: '++id, syncId, title, updatedAt',
       study_topics: '++id, syncId, title, category, createdAt',
@@ -297,7 +301,8 @@ export class ChurchMasterDatabase extends Dexie {
       'bible_interactions',
       'study_notes',
       'study_topics',
-      'reading_progress'
+      'reading_progress',
+      'bible_versions'
     ];
 
     for (const tableName of syncedTables) {

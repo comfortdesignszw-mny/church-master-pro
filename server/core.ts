@@ -11,7 +11,8 @@ export type SyncTableName =
   | 'bible_interactions'
   | 'study_notes'
   | 'study_topics'
-  | 'reading_progress';
+  | 'reading_progress'
+  | 'bible_versions';
 
 export interface D1PreparedStatementLike {
   bind(...values: unknown[]): D1PreparedStatementLike;
@@ -388,7 +389,20 @@ const SCHEMA_STATEMENTS = [
     deleted_at TEXT DEFAULT NULL,
     PRIMARY KEY (tenant_id, sync_id)
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_reading_progress_tenant_updated ON reading_progress(tenant_id, updated_at)`
+  `CREATE INDEX IF NOT EXISTS idx_reading_progress_tenant_updated ON reading_progress(tenant_id, updated_at)`,
+  `CREATE TABLE IF NOT EXISTS bible_versions (
+    sync_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    version_abbreviation TEXT NOT NULL,
+    version_name TEXT NOT NULL,
+    language TEXT DEFAULT 'English',
+    books_json TEXT DEFAULT '{}',
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT DEFAULT NULL,
+    PRIMARY KEY (tenant_id, sync_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_bible_versions_tenant_updated ON bible_versions(tenant_id, updated_at)`
 ];
 
 let schemaInitialized = false;
@@ -922,6 +936,10 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
               await ctx.db.prepare('UPDATE reading_progress SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
               applied.push(syncId);
               break;
+            case 'bible_versions':
+              await ctx.db.prepare('UPDATE bible_versions SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
+              applied.push(syncId);
+              break;
           }
           continue;
         }
@@ -1132,6 +1150,27 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
               .run();
             applied.push(syncId);
             break;
+
+          case 'bible_versions':
+            await ctx.db
+              .prepare(
+                `INSERT OR REPLACE INTO bible_versions
+                 (sync_id, tenant_id, version_id, version_abbreviation, version_name, language, books_json, updated_at, deleted_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+              )
+              .bind(
+                syncId,
+                tenantId,
+                String(payload.versionId || payload.versionAbbreviation || ''),
+                String(payload.versionAbbreviation || ''),
+                String(payload.versionName || ''),
+                String(payload.language || 'English'),
+                JSON.stringify(payload.booksData && typeof payload.booksData === 'object' ? payload.booksData : {}),
+                updatedAt
+              )
+              .run();
+            applied.push(syncId);
+            break;
         }
       }
 
@@ -1169,7 +1208,8 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         interactionRows,
         noteRows,
         topicRows,
-        progressRows
+        progressRows,
+        versionRows
       ] = await Promise.all([
         queryTable(
           'SELECT * FROM settings_church WHERE tenant_id = ? AND updated_at > ?',
@@ -1202,6 +1242,10 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         queryTable(
           'SELECT * FROM reading_progress WHERE tenant_id = ? AND updated_at > ?',
           'SELECT * FROM reading_progress WHERE tenant_id = ? AND deleted_at IS NULL'
+        ),
+        queryTable(
+          'SELECT * FROM bible_versions WHERE tenant_id = ? AND updated_at > ?',
+          'SELECT * FROM bible_versions WHERE tenant_id = ? AND deleted_at IS NULL'
         )
       ]);
 
@@ -1311,6 +1355,16 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
             completedVerses: safeParseJson<string[]>(r.completed_verses_json, []),
             progressPercent: Number(r.progress_percent || 0),
             lastUpdated: String(r.last_updated || ''),
+            updatedAt: String(r.updated_at),
+            deletedAt: r.deleted_at ? String(r.deleted_at) : null
+          })),
+          bible_versions: versionRows.map(r => ({
+            syncId: String(r.sync_id),
+            versionId: String(r.version_id || ''),
+            versionAbbreviation: String(r.version_abbreviation || ''),
+            versionName: String(r.version_name || ''),
+            language: String(r.language || 'English'),
+            booksData: safeParseJson<Record<string, Record<string, string[]>>>(r.books_json, {}),
             updatedAt: String(r.updated_at),
             deletedAt: r.deleted_at ? String(r.deleted_at) : null
           }))

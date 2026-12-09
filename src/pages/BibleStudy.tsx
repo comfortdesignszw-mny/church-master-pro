@@ -58,10 +58,11 @@ export function BibleStudy() {
   // Load the default starter SEED Bible if it doesn't exist
   useEffect(() => {
     const seedCheck = async () => {
-      const hasSeed = await db.bible_versions.get("SEED");
+      const hasSeed = await db.bible_versions.where('versionAbbreviation').equals("SEED").first();
       if (!hasSeed) {
-        await db.bible_versions.put({
-          id: "SEED",
+        await db.bible_versions.add({
+          syncId: crypto.randomUUID(),
+          versionId: "SEED",
           versionAbbreviation: "SEED",
           versionName: "Offline Starter Bible (Genesis 1 & John 1)",
           language: "English",
@@ -98,7 +99,8 @@ export function BibleStudy() {
                 "But as many as received him, to them gave he power to become the sons of God, even to them that believe on his name."
               ]
             }
-          }
+          },
+          updatedAt: new Date().toISOString()
         });
       }
     };
@@ -107,7 +109,7 @@ export function BibleStudy() {
 
   // Update selected book and chapter fallbacks when the version toggles
   useEffect(() => {
-    const currentVer = installedVersions.find(v => v.id === selectedVersionId);
+    const currentVer = installedVersions.find(v => v.versionAbbreviation === selectedVersionId || v.versionId === selectedVersionId);
     if (currentVer) {
       const books = Object.keys(currentVer.booksData);
       if (books.length > 0 && !books.includes(selectedBook)) {
@@ -235,14 +237,24 @@ export function BibleStudy() {
 
       setDownloadProgress(95);
 
-      // Save version locally in IndexedDB
-      await db.bible_versions.put({
-        id: versionAbbr,
-        versionAbbreviation: versionAbbr,
-        versionName: name,
-        language: "English",
-        booksData: parsedBooks
-      });
+      const existing = await db.bible_versions.where('versionAbbreviation').equals(versionAbbr).first();
+      if (existing?.id !== undefined) {
+        await db.bible_versions.update(existing.id, {
+          versionName: name,
+          booksData: parsedBooks,
+          updatedAt: new Date().toISOString()
+        });
+      } else {
+        await db.bible_versions.add({
+          syncId: crypto.randomUUID(),
+          versionId: versionAbbr,
+          versionAbbreviation: versionAbbr,
+          versionName: name,
+          language: "English",
+          booksData: parsedBooks,
+          updatedAt: new Date().toISOString()
+        });
+      }
 
       setDownloadProgress(-1);
       setSelectedVersionId(versionAbbr);
@@ -339,13 +351,24 @@ export function BibleStudy() {
 
         setDownloadProgress(95);
 
-        await db.bible_versions.put({
-          id: versionAbbr,
-          versionAbbreviation: versionAbbr,
-          versionName: `${name} (Offline Backup)`,
-          language: "English",
-          booksData: fallbackBooks
-        });
+        const existing = await db.bible_versions.where('versionAbbreviation').equals(versionAbbr).first();
+        if (existing?.id !== undefined) {
+          await db.bible_versions.update(existing.id, {
+            versionName: `${name} (Offline Backup)`,
+            booksData: fallbackBooks,
+            updatedAt: new Date().toISOString()
+          });
+        } else {
+          await db.bible_versions.add({
+            syncId: crypto.randomUUID(),
+            versionId: versionAbbr,
+            versionAbbreviation: versionAbbr,
+            versionName: `${name} (Offline Backup)`,
+            language: "English",
+            booksData: fallbackBooks,
+            updatedAt: new Date().toISOString()
+          });
+        }
 
         setSelectedVersionId(versionAbbr);
         setDownloadProgress(-1);
@@ -749,7 +772,7 @@ export function BibleStudy() {
 
               <div className="grid grid-cols-1 gap-2">
                 {biblePresetCDNs.map(preset => {
-                  const isInstalled = installedVersions.some(v => v.id === preset.abbr);
+                  const isInstalled = installedVersions.some(v => v.versionAbbreviation === preset.abbr || v.versionId === preset.abbr);
                   if (isInstalled) return null;
 
                   return (
