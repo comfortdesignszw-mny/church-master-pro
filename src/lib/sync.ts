@@ -3,6 +3,7 @@ import {
   setApplyingRemoteSync,
   type ChurchMasterDatabase
 } from '@/db';
+import { fetchWithRetry, parseJsonSafely } from '@/lib/api';
 
 export interface SyncStatusState {
   status: 'idle' | 'syncing' | 'synced' | 'offline' | 'error';
@@ -106,7 +107,7 @@ export async function runCloudSync(options: {
 
         const pushBatch = async (batch: typeof outboxItems) => {
           if (batch.length === 0) return;
-          const pushRes = await fetch('/api/sync/push', {
+          const pushRes = await fetchWithRetry('/api/sync/push', {
             method: 'POST',
             credentials: 'include',
             headers: {
@@ -125,25 +126,19 @@ export async function runCloudSync(options: {
             })
           });
 
-          if (!pushRes.ok) {
-            const rawErr = await pushRes.text().catch(() => '');
-            let errMessage = '';
-            try {
-              errMessage = (JSON.parse(rawErr) as { error?: string })?.error || '';
-            } catch {
-              errMessage = '';
-            }
-            throw new Error(errMessage ? `${errMessage} (${pushRes.status})` : `Push sync failed (${pushRes.status})`);
-          }
-
-          const pushJson = (await pushRes.json()) as {
+          const { data: pushJson, rawText } = await parseJsonSafely<{
             applied?: string[];
             rejected?: Array<{ syncId: string; reason: string }>;
-          };
+            error?: string;
+          }>(pushRes);
+
+          if (!pushRes.ok) {
+            throw new Error(pushJson?.error || rawText || `Push sync failed (${pushRes.status})`);
+          }
 
           const processedSyncIds = new Set<string>([
-            ...(pushJson.applied || []),
-            ...(pushJson.rejected || []).map(r => r.syncId)
+            ...(pushJson?.applied || []),
+            ...(pushJson?.rejected || []).map(r => r.syncId)
           ]);
 
           const idsToRemove = batch

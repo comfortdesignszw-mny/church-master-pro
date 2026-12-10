@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  ensureSchema,
   handleApiRequest,
   type D1DatabaseLike,
   type D1PreparedStatementLike
@@ -23,6 +24,8 @@ function createLocalSqliteAdapter(dbFilePath: string): D1DatabaseLike {
   }
   const sqlite = new DatabaseSync(dbFilePath);
   sqlite.exec('PRAGMA journal_mode = WAL;');
+  sqlite.exec('PRAGMA busy_timeout = 5000;');
+  sqlite.exec('PRAGMA synchronous = NORMAL;');
 
   const buildStatement = (query: string, boundValues: unknown[]): D1PreparedStatementLike => ({
     bind(...values: unknown[]) {
@@ -66,25 +69,41 @@ function createCloudflareD1HttpAdapter(accountId: string, apiToken: string, data
   const endpoint = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/d1/database/${encodeURIComponent(databaseId)}/query`;
 
   const executeQuery = async <T = Record<string, unknown>>(sql: string, params: unknown[]) => {
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiToken}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({ sql, params })
-    });
-    const json = (await res.json()) as {
-      success: boolean;
-      errors?: Array<{ message: string }>;
-      result?: Array<{ results: T[]; success: boolean; meta?: Record<string, unknown> }>;
-    };
-    if (!res.ok || !json.success) {
-      const errMsg = json.errors?.map(e => e.message).join('; ') || `D1 HTTP error ${res.status}`;
-      throw new Error(errMsg);
+    let lastError: Error | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ sql, params })
+      });
+      const rawText = await res.text();
+      let json: {
+        success?: boolean;
+        errors?: Array<{ message: string }>;
+        result?: Array<{ results: T[]; success: boolean; meta?: Record<string, unknown> }>;
+      } | null = null;
+      try {
+        json = JSON.parse(rawText);
+      } catch {
+        json = null;
+      }
+
+      if (res.ok && json?.success) {
+        return json.result?.[0] || { results: [], success: true, meta: {} };
+      }
+
+      const errMsg = json?.errors?.map(e => e.message).join('; ') || `D1 HTTP error ${res.status}`;
+      lastError = new Error(errMsg);
+      if (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) {
+        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+        continue;
+      }
+      throw lastError;
     }
-    const firstResult = json.result?.[0] || { results: [], success: true, meta: {} };
-    return firstResult;
+    throw lastError || new Error('Cloudflare D1 request failed');
   };
 
   const buildStatement = (query: string, boundValues: unknown[]): D1PreparedStatementLike => ({
@@ -131,6 +150,12 @@ async function startServer() {
   const engine = useCloudflareHttp ? 'cloudflare-d1-http' : 'sqlite-local';
   console.log(`[Church Master Pro Server] Database engine: ${engine} (D1 ID: ${D1_DATABASE_ID})`);
 
+  try {
+    await ensureSchema(dbAdapter);
+  } catch (err) {
+    console.warn('[Church Master Pro Server] Initial schema warm-up warning:', err);
+  }
+
   // Route all /api/* requests through the unified Cloudflare D1-compatible API core
   const HOP_BY_HOP_HEADERS = new Set([
     'connection',
@@ -148,9 +173,14 @@ async function startServer() {
   app.all('/api/*', async (req, res) => {
     try {
       const forwardedProto = req.get('x-forwarded-proto')?.split(',')[0]?.trim();
-      const protocol = forwardedProto || req.protocol || 'http';
+      const protocol = forwardedProto === 'https' || forwardedProto === 'http' ? forwardedProto : (req.protocol || 'http');
       const host = req.get('x-forwarded-host')?.split(',')[0]?.trim() || req.get('host') || 'localhost:3000';
-      const fullUrl = `${protocol}://${host}${req.originalUrl}`;
+      let fullUrl = `http://localhost:3000${req.originalUrl}`;
+      try {
+        fullUrl = new URL(`${protocol}://${host}${req.originalUrl}`).toString();
+      } catch {
+        fullUrl = `http://localhost:3000${req.originalUrl}`;
+      }
 
       const headers = new Headers();
       for (const [key, value] of Object.entries(req.headers)) {
@@ -204,12 +234,20 @@ async function startServer() {
   });
 
   if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa'
+    const vitePromise = import('vite').then(({ createServer: createViteServer }) =>
+      createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa'
+      })
+    );
+    app.use(async (req, res, next) => {
+      try {
+        const vite = await vitePromise;
+        vite.middlewares(req, res, next);
+      } catch (err) {
+        next(err);
+      }
     });
-    app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir, { maxAge: '1d' }));
