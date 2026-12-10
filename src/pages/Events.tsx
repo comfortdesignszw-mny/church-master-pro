@@ -664,11 +664,11 @@ Please join us!`;
                 <div>
                   <h3 className="font-display font-bold text-xl text-slate-100 leading-tight">{event.name}</h3>
                   <div className="flex flex-wrap items-center gap-2 mt-2">
-                     <span className={`w-2 h-2 rounded-full ${statusInfo.color} animate-pulse`} />
+                     <span className={`w-2 h-2 rounded-full ${statusInfo.color}`} />
                      <span className={`text-[10px] font-bold uppercase tracking-wider ${statusInfo.text}`}>{statusInfo.status}</span>
                      {event.category && (
                        <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                         • {event.category}
+                         · {event.category}
                        </span>
                      )}
                   </div>
@@ -706,7 +706,7 @@ Please join us!`;
                         }`}
                         title={alertsEnabled ? 'Auto Push Alerts Active (24h & Start Date) — Click to Mute' : 'Push Alerts Muted — Click to Enable'}
                       >
-                        {alertsEnabled ? <BellRing className="w-4 h-4 animate-pulse" /> : <Bell className="w-4 h-4" />}
+                        {alertsEnabled ? <BellRing className="w-4 h-4" /> : <Bell className="w-4 h-4" />}
                       </button>
                       <button
                         onClick={() => handleDeleteEvent(event.id)}
@@ -723,12 +723,12 @@ Please join us!`;
               <div className="space-y-3 mb-6 flex-1 text-sm text-slate-300">
                 <div className="flex items-start gap-3">
                   <CalendarIcon className="w-4 h-4 text-gold-500 shrink-0 mt-0.5" />
-                  <span className="font-medium">{displayDate}</span>
+                  <span className="font-medium tabular-nums">{displayDate}</span>
                 </div>
                 {event.time && (
                   <div className="flex items-start gap-3 text-sm text-slate-300">
                     <Clock className="w-4 h-4 text-gold-500 shrink-0 mt-0.5" />
-                    <span>{event.time}</span>
+                    <span className="tabular-nums">{event.time}</span>
                   </div>
                 )}
                 {event.venue && (
@@ -744,11 +744,11 @@ Please join us!`;
                   <div className="flex justify-between items-end">
                     <div>
                       <p className="text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-0.5">Target</p>
-                      <p className="text-sm font-bold text-slate-300">${target.toLocaleString(undefined, { minimumFractionDigits: 2 })}</p>
+                      <p className="text-sm font-bold text-slate-300 tabular-nums">${target.toLocaleString(undefined, { minimumFractionDigits: 2 })}</p>
                     </div>
                     <div className="text-right">
                       <p className="text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-0.5">Collected</p>
-                      <p className="text-sm font-bold text-emerald-400">+${collected.toLocaleString(undefined, { minimumFractionDigits: 2 })}</p>
+                      <p className="text-sm font-bold text-emerald-400 tabular-nums">+${collected.toLocaleString(undefined, { minimumFractionDigits: 2 })}</p>
                     </div>
                   </div>
 

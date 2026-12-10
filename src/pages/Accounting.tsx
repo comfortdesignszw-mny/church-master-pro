@@ -1188,23 +1188,23 @@ export function Accounting() {
 
           {/* KPI Strip */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 md:gap-4">
-            <div className="bg-midnight-900 border border-midnight-800 rounded-xl p-4">
+            <div className="bg-midnight-900 border border-midnight-800 hover:border-midnight-700 transition-colors rounded-xl p-4">
               <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400">Filtered Total</p>
-              <p className="mt-1 text-xl md:text-2xl font-black text-emerald-400 truncate">
+              <p className="mt-1 text-xl md:text-2xl font-black text-emerald-400 truncate tabular-nums">
                 ${perUserData.totalFilteredAmount.toLocaleString(undefined, { minimumFractionDigits: 2 })}
               </p>
             </div>
-            <div className="bg-midnight-900 border border-midnight-800 rounded-xl p-4">
+            <div className="bg-midnight-900 border border-midnight-800 hover:border-midnight-700 transition-colors rounded-xl p-4">
               <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400">Contributors</p>
-              <p className="mt-1 text-xl md:text-2xl font-black text-white">{perUserData.userSummary.length}</p>
+              <p className="mt-1 text-xl md:text-2xl font-black text-white tabular-nums">{perUserData.userSummary.length}</p>
             </div>
-            <div className="bg-midnight-900 border border-midnight-800 rounded-xl p-4">
+            <div className="bg-midnight-900 border border-midnight-800 hover:border-midnight-700 transition-colors rounded-xl p-4">
               <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400">Events / Categories</p>
-              <p className="mt-1 text-xl md:text-2xl font-black text-gold-400">{perUserData.activeEventCategoriesCount}</p>
+              <p className="mt-1 text-xl md:text-2xl font-black text-gold-400 tabular-nums">{perUserData.activeEventCategoriesCount}</p>
             </div>
-            <div className="bg-midnight-900 border border-midnight-800 rounded-xl p-4">
+            <div className="bg-midnight-900 border border-midnight-800 hover:border-midnight-700 transition-colors rounded-xl p-4">
               <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400">Contribution Entries</p>
-              <p className="mt-1 text-xl md:text-2xl font-black text-blue-400">{perUserData.filtered.length}</p>
+              <p className="mt-1 text-xl md:text-2xl font-black text-blue-400 tabular-nums">{perUserData.filtered.length}</p>
             </div>
           </div>
 
@@ -1243,8 +1243,8 @@ export function Accounting() {
                         <td className="px-5 py-3.5 max-w-md truncate text-slate-300" title={u.eventsList.join(', ')}>
                           {u.eventsList.join(', ')}
                         </td>
-                        <td className="px-5 py-3.5 text-center font-mono text-slate-300">{u.entryCount}</td>
-                        <td className="px-5 py-3.5 text-right font-bold text-emerald-400">
+                        <td className="px-5 py-3.5 text-center font-mono text-slate-300 tabular-nums">{u.entryCount}</td>
+                        <td className="px-5 py-3.5 text-right font-bold text-emerald-400 tabular-nums">
                           ${u.totalAmount.toLocaleString(undefined, { minimumFractionDigits: 2 })}
                         </td>
                       </tr>
@@ -1290,8 +1290,8 @@ export function Accounting() {
                         <td className="px-5 py-3 font-medium text-slate-200">{b.monthName}</td>
                         <td className="px-5 py-3 font-bold text-white">{b.userName}</td>
                         <td className="px-5 py-3 text-gold-400 font-medium">{b.eventOrCategory}</td>
-                        <td className="px-5 py-3 text-center font-mono text-slate-400">{b.entries}</td>
-                        <td className="px-5 py-3 text-right font-bold text-emerald-400">
+                        <td className="px-5 py-3 text-center font-mono text-slate-400 tabular-nums">{b.entries}</td>
+                        <td className="px-5 py-3 text-right font-bold text-emerald-400 tabular-nums">
                           ${b.subtotal.toLocaleString(undefined, { minimumFractionDigits: 2 })}
                         </td>
                       </tr>
@@ -1329,11 +1329,11 @@ export function Accounting() {
                   ) : (
                     perUserData.filtered.map((r, idx) => (
                       <tr key={r.id ?? idx} className="hover:bg-midnight-800/40 transition">
-                        <td className="px-5 py-3 text-slate-300">{r.displayDate}</td>
+                        <td className="px-5 py-3 text-slate-300 tabular-nums">{r.displayDate}</td>
                         <td className="px-5 py-3 font-medium text-white">{r.userName}</td>
                         <td className="px-5 py-3 text-slate-200">{r.eventOrCategory}</td>
                         <td className="px-5 py-3 text-slate-500">{r.notes || '—'}</td>
-                        <td className="px-5 py-3 text-right font-bold text-emerald-400">
+                        <td className="px-5 py-3 text-right font-bold text-emerald-400 tabular-nums">
                           +${r.amount.toLocaleString(undefined, { minimumFractionDigits: 2 })}
                         </td>
                       </tr>
@@ -1353,7 +1353,7 @@ export function Accounting() {
             <Wallet className="w-16 h-16 md:w-24 md:h-24" />
           </div>
           <p className="text-[10px] md:text-sm font-bold tracking-widest uppercase text-slate-400">Total Treasury</p>
-          <p className="mt-1 md:mt-2 text-2xl md:text-3xl font-black font-display text-slate-100 truncate">${treasuryBalance.toLocaleString(undefined, {minimumFractionDigits: 2})}</p>
+          <p className="mt-1 md:mt-2 text-2xl md:text-3xl font-black font-display text-slate-100 truncate tabular-nums">${treasuryBalance.toLocaleString(undefined, {minimumFractionDigits: 2})}</p>
         </div>
         <div className="grid grid-cols-2 gap-3 md:hidden">
           <div className="bg-midnight-900 border border-midnight-800 rounded-xl p-4 neon-glow">
@@ -1361,30 +1361,30 @@ export function Accounting() {
                <ArrowUpRight className="w-3 h-3 text-emerald-400 shrink-0" />
                Inflow
             </p>
-            <p className="mt-1 text-xl font-black font-display text-emerald-400 truncate">${totalIncome.toLocaleString(undefined, {minimumFractionDigits: 1})}</p>
+            <p className="mt-1 text-xl font-black font-display text-emerald-400 truncate tabular-nums">${totalIncome.toLocaleString(undefined, {minimumFractionDigits: 1})}</p>
           </div>
           <div className="bg-midnight-900 border border-midnight-800 rounded-xl p-4 neon-glow">
             <p className="flex items-center gap-1 text-[9px] font-bold tracking-widest uppercase text-slate-400">
                <ArrowDownRight className="w-3 h-3 text-rose-400 shrink-0" />
                Outflow
             </p>
-            <p className="mt-1 text-xl font-black font-display text-rose-400 truncate">${totalExpense.toLocaleString(undefined, {minimumFractionDigits: 1})}</p>
+            <p className="mt-1 text-xl font-black font-display text-rose-400 truncate tabular-nums">${totalExpense.toLocaleString(undefined, {minimumFractionDigits: 1})}</p>
           </div>
         </div>
         
-        <div className="hidden md:block bg-midnight-900 border border-midnight-800 rounded-xl p-6 neon-glow">
+        <div className="hidden md:block bg-midnight-900 border border-midnight-800 hover:border-midnight-700 transition-colors rounded-xl p-6 neon-glow">
           <p className="flex items-center gap-2 text-sm font-bold tracking-widest uppercase text-slate-400">
              <ArrowUpRight className="w-4 h-4 text-emerald-400 shrink-0" />
              Total Inflow
           </p>
-          <p className="mt-2 text-3xl font-black font-display text-emerald-400 truncate">${totalIncome.toLocaleString(undefined, {minimumFractionDigits: 2})}</p>
+          <p className="mt-2 text-3xl font-black font-display text-emerald-400 truncate tabular-nums">${totalIncome.toLocaleString(undefined, {minimumFractionDigits: 2})}</p>
         </div>
-        <div className="hidden md:block bg-midnight-900 border border-midnight-800 rounded-xl p-6 neon-glow">
+        <div className="hidden md:block bg-midnight-900 border border-midnight-800 hover:border-midnight-700 transition-colors rounded-xl p-6 neon-glow">
           <p className="flex items-center gap-2 text-sm font-bold tracking-widest uppercase text-slate-400">
              <ArrowDownRight className="w-4 h-4 text-rose-400 shrink-0" />
              Total Outflow
           </p>
-          <p className="mt-2 text-3xl font-black font-display text-rose-400 truncate">${totalExpense.toLocaleString(undefined, {minimumFractionDigits: 2})}</p>
+          <p className="mt-2 text-3xl font-black font-display text-rose-400 truncate tabular-nums">${totalExpense.toLocaleString(undefined, {minimumFractionDigits: 2})}</p>
         </div>
       </div>
 
@@ -1552,7 +1552,7 @@ export function Accounting() {
                   const matchedMember = t.memberId ? members.find(m => m.id === t.memberId) : null;
                   return (
                     <tr key={t.id} className="hover:bg-midnight-800/50 transition">
-                      <td className="px-6 py-4">{format(parseLocalDateSafe(t.date), 'MMM dd, yyyy')}</td>
+                      <td className="px-6 py-4 tabular-nums">{format(parseLocalDateSafe(t.date), 'MMM dd, yyyy')}</td>
                       <td className="px-6 py-4">
                         <span className={`inline-flex items-center px-2 py-1 rounded text-xs font-medium ${
                           t.type === 'income' ? 'bg-emerald-900/40 text-emerald-400' : 'bg-rose-900/40 text-rose-400'
@@ -1575,7 +1575,7 @@ export function Accounting() {
                           <span className="text-slate-600">—</span>
                         )}
                       </td>
-                      <td className={`px-6 py-4 text-right font-medium ${t.type === 'income' ? 'text-emerald-400' : 'text-rose-400'}`}>
+                      <td className={`px-6 py-4 text-right font-medium tabular-nums ${t.type === 'income' ? 'text-emerald-400' : 'text-rose-400'}`}>
                          {t.type === 'income' ? '+' : '-'}${t.amount.toLocaleString(undefined, {minimumFractionDigits:2})}
                       </td>
                     </tr>

@@ -97,6 +97,12 @@ export function markNotificationRead(tenantId: string | null | undefined, id: st
   saveNotifications(tenantId, updated);
 }
 
+export function dismissNotification(tenantId: string | null | undefined, id: string): void {
+  const list = loadNotifications(tenantId);
+  const updated = list.filter(item => item.id !== id);
+  saveNotifications(tenantId, updated);
+}
+
 export function markAllNotificationsRead(tenantId: string | null | undefined): void {
   const list = loadNotifications(tenantId);
   const updated = list.map(item => ({ ...item, read: true }));

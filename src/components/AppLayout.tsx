@@ -8,12 +8,13 @@ import { useAuth } from "@/lib/auth";
 import {
   Download, Menu, Moon, Sun, Sparkles,
   Search, Users, Calendar, Coins, X, Cloud, CloudOff,
-  RefreshCw, LogOut, AlertCircle, Bell, BellRing, Volume2, VolumeX, CheckCheck, Trash2, BookOpen, Gift
+  RefreshCw, LogOut, AlertCircle, Bell, BellRing, Volume2, VolumeX, CheckCheck, Trash2, BookOpen, Gift, Check, ArrowUpRight
 } from "lucide-react";
 import {
   dispatchPushNotification,
   loadNotifications,
   markNotificationRead,
+  dismissNotification,
   markAllNotificationsRead,
   clearAllNotifications,
   isNotificationSoundEnabled,
@@ -66,11 +67,13 @@ function AuthenticatedShell() {
   // Notifications status bar state
   const [alerts, setAlerts] = useState<AppAlertItem[]>(() => loadNotifications(tenant?.id));
   const [showAlertsDrawer, setShowAlertsDrawer] = useState(false);
+  const [alertsFilter, setAlertsFilter] = useState<'all' | 'unread'>('all');
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => isNotificationSoundEnabled());
   const [pushPerm, setPushPerm] = useState<string>(() =>
     typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
   );
   const alertsDropdownRef = useRef<HTMLDivElement>(null);
+  const alertsButtonRef = useRef<HTMLButtonElement>(null);
 
   // Global search states & db metrics queries
   const [searchQuery, setSearchQuery] = useState("");
@@ -82,18 +85,33 @@ function AuthenticatedShell() {
   const transactionsList = useLiveQuery(() => db.transactions.toArray(), [tenant?.id]) || [];
   const eventsSignature = eventsList.map(e => `${e.id}:${e.date}:${e.time || ''}:${e.reminderSet !== false}`).join('|');
 
-  // Reset and collapse dropdowns on click-away mousedown
+  // Reset and collapse dropdowns on click-away mousedown or Escape key
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
-      if (searchDropdownRef.current && !searchDropdownRef.current.contains(event.target as Node)) {
+      const target = event.target as Node;
+      if (searchDropdownRef.current && !searchDropdownRef.current.contains(target)) {
         setShowSearchResults(false);
       }
-      if (alertsDropdownRef.current && !alertsDropdownRef.current.contains(event.target as Node)) {
+      if (
+        alertsDropdownRef.current &&
+        !alertsDropdownRef.current.contains(target) &&
+        !(alertsButtonRef.current && alertsButtonRef.current.contains(target))
+      ) {
         setShowAlertsDrawer(false);
       }
     }
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        setShowAlertsDrawer(false);
+        setShowSearchResults(false);
+      }
+    }
     document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
   }, []);
 
   // Subscribe to notifications store changes & service worker click navigation
@@ -347,7 +365,7 @@ function AuthenticatedShell() {
     <div className="flex h-screen bg-midnight-950 text-slate-300 font-sans overflow-hidden">
       <Sidebar isOpen={isSidebarOpen} setIsOpen={setIsSidebarOpen} />
       <div className="flex flex-1 flex-col overflow-hidden w-full">
-        <header className="h-16 border-b border-midnight-800 bg-midnight-900/50 flex items-center justify-between px-4 md:px-8 backdrop-blur-sm shrink-0 gap-2">
+        <header className="relative z-40 h-16 border-b border-midnight-800/90 bg-midnight-900/85 flex items-center justify-between px-4 md:px-8 backdrop-blur-md shrink-0 gap-2 shadow-[0_8px_30px_rgba(2,6,23,0.45)]">
           <div className="flex items-center gap-2 md:gap-3 min-w-0">
             <button
               onClick={() => setIsSidebarOpen(true)}
@@ -587,152 +605,34 @@ function AuthenticatedShell() {
 
 
 
-            {/* Status Bar Push Notifications & Alerts Center */}
-            <div className="relative" ref={alertsDropdownRef}>
+            {/* Status Bar Push Notifications Bell Trigger */}
+            <div className="relative">
               <button
+                ref={alertsButtonRef}
                 type="button"
+                aria-expanded={showAlertsDrawer}
+                aria-label="Open notifications"
                 onClick={() => setShowAlertsDrawer(prev => !prev)}
-                className={`relative p-1.5 md:p-2 rounded border flex items-center justify-center transition cursor-pointer ${
-                  unreadAlertsCount > 0
-                    ? 'bg-gold-500/10 border-gold-500/35 text-gold-400 hover:bg-gold-500/20'
-                    : 'bg-midnight-950 border-midnight-800 text-slate-400 hover:text-gold-400 hover:bg-midnight-900'
+                className={`relative p-1.5 md:p-2 rounded-lg border flex items-center justify-center transition cursor-pointer ${
+                  showAlertsDrawer
+                    ? 'bg-gold-500/20 border-gold-400 text-gold-300 shadow-[0_0_16px_rgba(251,191,36,0.25)]'
+                    : unreadAlertsCount > 0
+                      ? 'bg-gold-500/10 border-gold-500/40 text-gold-400 hover:bg-gold-500/20'
+                      : 'bg-midnight-950 border-midnight-800 text-slate-400 hover:text-gold-400 hover:bg-midnight-900'
                 }`}
-                title="Notifications & Reminders"
+                title={unreadAlertsCount > 0 ? `${unreadAlertsCount} unread notification(s)` : 'Notifications & Reminders'}
               >
                 {unreadAlertsCount > 0 ? (
-                  <BellRing className="w-4 h-4 animate-pulse text-gold-400" />
+                  <BellRing className="w-4 h-4 text-gold-400" />
                 ) : (
                   <Bell className="w-4 h-4" />
                 )}
                 {unreadAlertsCount > 0 && (
-                  <span className="absolute -top-1.5 -right-1.5 min-w-[17px] h-[17px] px-1 rounded-full bg-rose-500 text-white text-[9px] font-black flex items-center justify-center shadow-md border border-midnight-950">
+                  <span className="absolute -top-1.5 -right-1.5 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[9px] font-black tabular-nums flex items-center justify-center shadow-md border border-midnight-950">
                     {unreadAlertsCount > 9 ? '9+' : unreadAlertsCount}
                   </span>
                 )}
               </button>
-
-              {showAlertsDrawer && (
-                <div className="absolute right-0 top-full mt-2 w-80 sm:w-96 bg-midnight-900 border border-midnight-700 rounded-xl shadow-[0_24px_60px_rgba(0,0,0,0.85)] z-[210] overflow-hidden backdrop-blur-md">
-                  <div className="px-4 py-3 border-b border-midnight-800 bg-midnight-950/80 flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <Bell className="w-4 h-4 text-gold-400" />
-                      <span className="text-xs font-black uppercase tracking-wider text-slate-100">
-                        Alerts & Push Center
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const next = !soundEnabled;
-                          setSoundEnabled(next);
-                          setNotificationSoundEnabled(next);
-                        }}
-                        className="p-1.5 rounded bg-midnight-900 border border-midnight-800 text-slate-400 hover:text-gold-400 transition cursor-pointer"
-                        title={soundEnabled ? 'Mute notification chime' : 'Enable notification chime'}
-                      >
-                        {soundEnabled ? <Volume2 className="w-3.5 h-3.5 text-emerald-400" /> : <VolumeX className="w-3.5 h-3.5 text-slate-500" />}
-                      </button>
-                      {unreadAlertsCount > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => markAllNotificationsRead(tenant?.id)}
-                          className="p-1.5 rounded bg-midnight-900 border border-midnight-800 text-slate-400 hover:text-emerald-400 transition cursor-pointer"
-                          title="Mark all as read"
-                        >
-                          <CheckCheck className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                      {alerts.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => clearAllNotifications(tenant?.id)}
-                          className="p-1.5 rounded bg-midnight-900 border border-midnight-800 text-slate-400 hover:text-rose-400 transition cursor-pointer"
-                          title="Clear notification history"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {pushPerm !== 'granted' && pushPerm !== 'unsupported' && (
-                    <div className="px-4 py-2.5 bg-gold-500/10 border-b border-gold-500/20 flex items-center justify-between gap-2">
-                      <span className="text-[10px] text-gold-300 font-semibold leading-snug">
-                        Enable device push alerts for Bible study, events & birthdays.
-                      </span>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const res = await requestPushPermission();
-                          setPushPerm(res);
-                          if (res === 'granted') {
-                            await dispatchPushNotification({
-                              tenantId: tenant?.id,
-                              title: 'Push Alerts Enabled',
-                              body: 'You will now receive push notifications with sound alerts.',
-                              category: 'system',
-                              route: '/'
-                            });
-                          }
-                        }}
-                        className="px-2.5 py-1 bg-gold-500 hover:bg-gold-400 text-midnight-950 rounded text-[10px] font-black uppercase shrink-0 cursor-pointer"
-                      >
-                        Enable
-                      </button>
-                    </div>
-                  )}
-
-                  <div className="max-h-80 overflow-y-auto divide-y divide-midnight-800/70 custom-scrollbar">
-                    {alerts.length === 0 ? (
-                      <div className="p-6 text-center space-y-1">
-                        <Bell className="w-6 h-6 text-slate-600 mx-auto" />
-                        <p className="text-xs text-slate-400 font-medium">No alerts yet</p>
-                        <p className="text-[10px] text-slate-500">Bible study reminders, event alerts & birthdays will appear here.</p>
-                      </div>
-                    ) : (
-                      alerts.map(item => (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => {
-                            markNotificationRead(tenant?.id, item.id);
-                            setShowAlertsDrawer(false);
-                            navigate(item.route || '/');
-                          }}
-                          className={`w-full text-left px-4 py-3 hover:bg-midnight-950/70 transition flex items-start gap-3 cursor-pointer ${
-                            !item.read ? 'bg-gold-500/5' : ''
-                          }`}
-                        >
-                          <div className="w-7 h-7 rounded-full bg-midnight-950 border border-midnight-800 flex items-center justify-center shrink-0 mt-0.5">
-                            {item.category === 'bible' ? (
-                              <BookOpen className="w-3.5 h-3.5 text-gold-400" />
-                            ) : item.category === 'event' ? (
-                              <Calendar className="w-3.5 h-3.5 text-blue-400" />
-                            ) : item.category === 'birthday' ? (
-                              <Gift className="w-3.5 h-3.5 text-pink-400" />
-                            ) : (
-                              <Bell className="w-3.5 h-3.5 text-emerald-400" />
-                            )}
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <div className="flex items-center justify-between gap-2">
-                              <p className={`text-xs font-bold truncate ${!item.read ? 'text-white' : 'text-slate-300'}`}>
-                                {item.title}
-                              </p>
-                              {!item.read && <span className="w-2 h-2 rounded-full bg-gold-400 shrink-0" />}
-                            </div>
-                            <p className="text-[11px] text-slate-400 line-clamp-2 mt-0.5">{item.body}</p>
-                            <p className="text-[9px] text-slate-500 font-mono mt-1">
-                              {new Date(item.createdAt).toLocaleString()}
-                            </p>
-                          </div>
-                        </button>
-                      ))
-                    )}
-                  </div>
-                </div>
-              )}
             </div>
 
             <div className="text-right hidden sm:block">
@@ -782,22 +682,271 @@ function AuthenticatedShell() {
         </main>
       </div>
 
+      {/* Top-Layer Floating Notification Center Window Overlay */}
+      {showAlertsDrawer && (() => {
+        const visibleAlerts = alertsFilter === 'unread' ? alerts.filter(a => !a.read) : alerts;
+        return (
+          <>
+            {/* Click anywhere outside notification window to close */}
+            <div
+              className="fixed inset-0 z-[310] bg-midnight-950/45 backdrop-blur-[1.5px] animate-in fade-in duration-150"
+              onClick={() => setShowAlertsDrawer(false)}
+              aria-hidden="true"
+            />
+            <div
+              ref={alertsDropdownRef}
+              role="dialog"
+              aria-label="Notifications Window"
+              className="fixed top-[72px] left-3 right-3 sm:left-auto sm:right-6 md:right-8 sm:w-[420px] bg-midnight-900 border border-midnight-700/90 rounded-2xl shadow-[0_28px_70px_rgba(0,0,0,0.85)] z-[320] overflow-hidden backdrop-blur-xl animate-in fade-in slide-in-from-top-2 duration-150 flex flex-col max-h-[calc(100vh-92px)]"
+            >
+              {/* Window Header */}
+              <div className="px-4 py-3.5 border-b border-midnight-800 bg-midnight-950/85 flex items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-gold-500/15 border border-gold-500/30 flex items-center justify-center shrink-0">
+                    <BellRing className="w-4 h-4 text-gold-400" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-xs font-bold tracking-wide text-slate-100 truncate">
+                      Notifications
+                    </h3>
+                    <p className="text-[11px] text-slate-400 tabular-nums">
+                      {unreadAlertsCount > 0 ? `${unreadAlertsCount} unread message${unreadAlertsCount === 1 ? '' : 's'}` : 'All caught up'}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !soundEnabled;
+                      setSoundEnabled(next);
+                      setNotificationSoundEnabled(next);
+                    }}
+                    className="p-1.5 rounded-lg bg-midnight-900 border border-midnight-800 text-slate-400 hover:text-gold-400 transition cursor-pointer"
+                    title={soundEnabled ? 'Mute notification chime' : 'Enable notification chime'}
+                  >
+                    {soundEnabled ? <Volume2 className="w-3.5 h-3.5 text-emerald-400" /> : <VolumeX className="w-3.5 h-3.5 text-slate-500" />}
+                  </button>
+                  {unreadAlertsCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => markAllNotificationsRead(tenant?.id)}
+                      className="p-1.5 rounded-lg bg-midnight-900 border border-midnight-800 text-slate-400 hover:text-emerald-400 transition cursor-pointer"
+                      title="Mark all as read"
+                    >
+                      <CheckCheck className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  {alerts.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => clearAllNotifications(tenant?.id)}
+                      className="p-1.5 rounded-lg bg-midnight-900 border border-midnight-800 text-slate-400 hover:text-rose-400 transition cursor-pointer"
+                      title="Clear all notifications"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowAlertsDrawer(false)}
+                    className="p-1.5 rounded-lg bg-midnight-900 border border-midnight-800 text-slate-400 hover:text-white transition cursor-pointer ml-0.5"
+                    title="Close notifications window"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Interactive All / Unread Filter Segmented Control */}
+              {alerts.length > 0 && (
+                <div className="px-4 py-2 border-b border-midnight-800/80 bg-midnight-950/40 flex items-center justify-between gap-2 shrink-0">
+                  <div className="inline-flex p-0.5 rounded-lg bg-midnight-950 border border-midnight-800">
+                    <button
+                      type="button"
+                      onClick={() => setAlertsFilter('all')}
+                      className={`px-3 py-1 rounded-md text-[11px] font-semibold transition cursor-pointer ${
+                        alertsFilter === 'all'
+                          ? 'bg-midnight-800 text-white shadow-sm'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      All ({alerts.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAlertsFilter('unread')}
+                      className={`px-3 py-1 rounded-md text-[11px] font-semibold transition cursor-pointer ${
+                        alertsFilter === 'unread'
+                          ? 'bg-gold-500 text-midnight-950 font-bold shadow-sm'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Unread ({unreadAlertsCount})
+                    </button>
+                  </div>
+                  <span className="text-[10px] text-slate-500 hidden sm:inline">Click outside to close</span>
+                </div>
+              )}
+
+              {/* Push Permission Callout */}
+              {pushPerm !== 'granted' && pushPerm !== 'unsupported' && (
+                <div className="px-4 py-2.5 bg-gold-500/10 border-b border-gold-500/20 flex items-center justify-between gap-2 shrink-0">
+                  <span className="text-[11px] text-gold-300 font-medium leading-snug">
+                    Enable browser push alerts for events, Bible study &amp; birthdays.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await requestPushPermission();
+                      setPushPerm(res);
+                      if (res === 'granted') {
+                        await dispatchPushNotification({
+                          tenantId: tenant?.id,
+                          title: 'Push Alerts Enabled',
+                          body: 'You will now receive push notifications with sound alerts.',
+                          category: 'system',
+                          route: '/'
+                        });
+                      }
+                    }}
+                    className="px-3 py-1.5 bg-gold-500 hover:bg-gold-400 text-midnight-950 rounded-lg text-[10px] font-bold uppercase tracking-wide shrink-0 cursor-pointer transition"
+                  >
+                    Enable
+                  </button>
+                </div>
+              )}
+
+              {/* Notification List */}
+              <div className="flex-1 overflow-y-auto divide-y divide-midnight-800/80 custom-scrollbar">
+                {visibleAlerts.length === 0 ? (
+                  <div className="p-8 text-center space-y-2">
+                    <div className="w-11 h-11 rounded-full bg-midnight-950 border border-midnight-800 flex items-center justify-center mx-auto">
+                      <Bell className="w-5 h-5 text-slate-500" />
+                    </div>
+                    <p className="text-xs text-slate-200 font-semibold">
+                      {alertsFilter === 'unread' ? 'No unread notifications' : 'No notifications yet'}
+                    </p>
+                    <p className="text-[11px] text-slate-500 max-w-xs mx-auto leading-relaxed">
+                      Event 24h &amp; start-date reminders, Bible study prompts, and member birthday alerts will appear here.
+                    </p>
+                  </div>
+                ) : (
+                  visibleAlerts.map(item => (
+                    <div
+                      key={item.id}
+                      onClick={() => {
+                        if (!item.read) {
+                          markNotificationRead(tenant?.id, item.id);
+                        }
+                      }}
+                      className={`px-4 py-3.5 transition flex items-start gap-3 ${
+                        !item.read
+                          ? 'bg-gold-500/[0.06] hover:bg-gold-500/[0.09] cursor-pointer'
+                          : 'hover:bg-midnight-950/50'
+                      }`}
+                    >
+                      <div className="w-8 h-8 rounded-lg bg-midnight-950 border border-midnight-800 flex items-center justify-center shrink-0 mt-0.5">
+                        {item.category === 'bible' ? (
+                          <BookOpen className="w-4 h-4 text-gold-400" />
+                        ) : item.category === 'event' ? (
+                          <Calendar className="w-4 h-4 text-blue-400" />
+                        ) : item.category === 'birthday' ? (
+                          <Gift className="w-4 h-4 text-pink-400" />
+                        ) : (
+                          <Bell className="w-4 h-4 text-emerald-400" />
+                        )}
+                      </div>
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <p className={`text-xs font-bold leading-snug ${!item.read ? 'text-white' : 'text-slate-300'}`}>
+                              {item.title}
+                            </p>
+                            {!item.read && (
+                              <span className="w-1.5 h-1.5 rounded-full bg-gold-400 shrink-0" aria-label="Unread" />
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              dismissNotification(tenant?.id, item.id);
+                            }}
+                            className="p-1 -mt-1 -mr-1 rounded-md text-slate-500 hover:text-rose-400 hover:bg-midnight-800 transition shrink-0 cursor-pointer"
+                            title="Dismiss notification"
+                            aria-label="Dismiss notification"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        <p className="text-[11px] text-slate-300/90 leading-relaxed mt-1 break-words">
+                          {item.body}
+                        </p>
+
+                        <div className="flex items-center justify-between gap-2 mt-2.5">
+                          <span className="text-[10px] text-slate-500 font-mono tabular-nums">
+                            {new Date(item.createdAt).toLocaleString()}
+                          </span>
+                          <div className="flex items-center gap-2 shrink-0">
+                            {!item.read && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  markNotificationRead(tenant?.id, item.id);
+                                }}
+                                className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-400 hover:text-emerald-300 transition cursor-pointer"
+                              >
+                                <Check className="w-3 h-3" />
+                                Mark read
+                              </button>
+                            )}
+                            {item.route && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  markNotificationRead(tenant?.id, item.id);
+                                  setShowAlertsDrawer(false);
+                                  navigate(item.route);
+                                }}
+                                className="inline-flex items-center gap-0.5 text-[10px] font-bold text-gold-400 hover:text-gold-300 transition cursor-pointer"
+                              >
+                                Open
+                                <ArrowUpRight className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </>
+        );
+      })()}
+
       {/* Daily Bible Study Push/In-App Alert Overlay */}
       {showBibleStudyBanner && (
-        <div className="fixed bottom-6 left-6 right-6 md:left-auto md:right-8 md:max-w-md bg-zinc-950/95 border border-gold-500/30 rounded-xl p-5 shadow-[0_15px_40px_rgba(0,0,0,0.7)] z-[999] animate-in slide-in-from-bottom-5 duration-300 backdrop-blur-md">
+        <div className="fixed bottom-6 left-6 right-6 md:left-auto md:right-8 md:max-w-md bg-midnight-900/95 border border-gold-500/35 rounded-2xl p-5 shadow-[0_20px_50px_rgba(2,6,23,0.85)] z-[280] animate-in slide-in-from-bottom-5 duration-200 backdrop-blur-md">
           <div className="flex gap-3.5">
-            <div className="w-10 h-10 rounded-full bg-gold-500/10 border border-gold-500/25 flex items-center justify-center text-gold-500 shrink-0">
-              <Sparkles className="w-5 h-5 animate-pulse text-gold-400" />
+            <div className="w-10 h-10 rounded-xl bg-gold-500/15 border border-gold-500/30 flex items-center justify-center text-gold-400 shrink-0">
+              <Sparkles className="w-5 h-5 text-gold-400" />
             </div>
             <div className="flex-1 text-left">
-              <h4 className="text-xs font-black uppercase text-gold-500 tracking-wider flex items-center gap-2 mb-1.5 font-mono">
-                <span>Daily Encouragement</span>
-                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping shrink-0" />
+              <h4 className="text-xs font-bold uppercase text-gold-400 tracking-wider mb-1">
+                Daily Bible Encouragement
               </h4>
-              <p className="text-xs text-slate-100 font-medium leading-relaxed mb-4">
-                Have you found time to commit yourself to learning about the word of God? Take a few minutes to read the Word!!
+              <p className="text-xs text-slate-200 font-medium leading-relaxed mb-4">
+                Have you found time to commit yourself to learning about the word of God? Take a few minutes to read the Word!
               </p>
-              <div className="flex gap-3 justify-end items-center">
+              <div className="flex gap-2 justify-end items-center">
                 <button
                   onClick={() => {
                     const todayStr = new Date().toISOString().split('T')[0];
@@ -805,7 +954,7 @@ function AuthenticatedShell() {
                     localStorage.setItem(`bible_study_reminded_${tenantPrefix}_${todayStr}`, 'true');
                     setShowBibleStudyBanner(false);
                   }}
-                  className="px-3 py-1.5 text-[10px] uppercase font-black text-slate-500 hover:text-slate-300 transition cursor-pointer font-mono"
+                  className="px-3 py-1.5 text-[11px] font-semibold text-slate-400 hover:text-slate-200 transition cursor-pointer"
                 >
                   Dismiss
                 </button>
@@ -817,9 +966,9 @@ function AuthenticatedShell() {
                     setShowBibleStudyBanner(false);
                     navigate('/bible-study');
                   }}
-                  className="px-4 py-2 bg-gradient-to-r from-gold-500 to-gold-600 hover:from-gold-400 hover:to-gold-500 text-midnight-950 text-[10px] font-black uppercase tracking-wider rounded-lg transition cursor-pointer shadow-md"
+                  className="px-4 py-2 bg-gold-500 hover:bg-gold-400 text-midnight-950 text-[11px] font-bold tracking-wide rounded-lg transition cursor-pointer shadow-sm"
                 >
-                  Read Now →
+                  Read Now
                 </button>
               </div>
             </div>
