@@ -126,8 +126,14 @@ export async function runCloudSync(options: {
           });
 
           if (!pushRes.ok) {
-            const errBody = await pushRes.json().catch(() => ({}));
-            throw new Error((errBody as { error?: string }).error || `Push sync failed (${pushRes.status})`);
+            const rawErr = await pushRes.text().catch(() => '');
+            let errMessage = '';
+            try {
+              errMessage = (JSON.parse(rawErr) as { error?: string })?.error || '';
+            } catch {
+              errMessage = '';
+            }
+            throw new Error(errMessage ? `${errMessage} (${pushRes.status})` : `Push sync failed (${pushRes.status})`);
           }
 
           const pushJson = (await pushRes.json()) as {
@@ -164,12 +170,21 @@ export async function runCloudSync(options: {
 
       const pullRes = await fetch(pullUrl, {
         credentials: 'include',
-        headers: token ? { Authorization: `Bearer ${token}` } : {}
+        headers: {
+          'X-Requested-With': 'XMLHttpRequest',
+          ...(token ? { Authorization: `Bearer ${token}` } : {})
+        }
       });
 
       if (!pullRes.ok) {
-        const errBody = await pullRes.json().catch(() => ({}));
-        throw new Error((errBody as { error?: string }).error || `Pull sync failed (${pullRes.status})`);
+        const rawErr = await pullRes.text().catch(() => '');
+        let errMessage = '';
+        try {
+          errMessage = (JSON.parse(rawErr) as { error?: string })?.error || '';
+        } catch {
+          errMessage = '';
+        }
+        throw new Error(errMessage ? `${errMessage} (${pullRes.status})` : `Pull sync failed (${pullRes.status})`);
       }
 
       const pulled = (await pullRes.json()) as PullResponse;

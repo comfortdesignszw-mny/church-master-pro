@@ -1,5 +1,5 @@
 // 100% Offline Standalone PWA Service Worker for Church Master Pro
-const CACHE_NAME = "church-master-v2026.5";
+const CACHE_NAME = "church-master-v2026.6";
 const CORE_SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -25,7 +25,7 @@ self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
       console.log("[Service Worker] Pre-caching Core Shell Assets for 100% Offline Startup");
-      return cache.addAll(CORE_SHELL_ASSETS);
+      return Promise.allSettled(CORE_SHELL_ASSETS.map((asset) => cache.add(asset)));
     }).then(() => self.skipWaiting())
   );
 });

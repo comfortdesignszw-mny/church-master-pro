@@ -57,11 +57,36 @@ function roleBadgeStyle(role: UserRole): string {
   }
 }
 
+async function parseJsonSafely(res: Response): Promise<{ data: Record<string, any> | null; isJson: boolean }> {
+  const raw = await res.text();
+  if (!raw) return { data: null, isJson: false };
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      return { data: parsed as Record<string, any>, isJson: true };
+    }
+    return { data: null, isJson: false };
+  } catch {
+    return { data: null, isJson: false };
+  }
+}
+
 export function UserManagementPanel() {
-  const { user, tenant, permissions, isLocalSandbox, getAuthToken, syncState } = useAuth();
+  const {
+    user,
+    tenant,
+    permissions,
+    isLocalSandbox,
+    getAuthToken,
+    syncState,
+    needsServerReauth,
+    markServerReauthNeeded,
+    reverifyActiveSession
+  } = useAuth();
 
   const [usersList, setUsersList] = useState<WorkspaceUser[]>([]);
   const [loading, setLoading] = useState(false);
+  const [submittingCreate, setSubmittingCreate] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
 
   const [showCreateForm, setShowCreateForm] = useState(false);
@@ -72,6 +97,9 @@ export function UserManagementPanel() {
 
   const [resetPinUserId, setResetPinUserId] = useState<string | null>(null);
   const [newPinValue, setNewPinValue] = useState('');
+
+  const [reconnectPin, setReconnectPin] = useState('');
+  const [reconnecting, setReconnecting] = useState(false);
 
   const [feedback, setFeedback] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
 
@@ -102,16 +130,31 @@ export function UserManagementPanel() {
         credentials: 'include',
         headers: buildAuthHeaders(false)
       });
-      if (res.ok) {
-        const data = await res.json();
-        setUsersList(data.users || []);
+      const { data } = await parseJsonSafely(res);
+      if (res.status === 401) {
+        markServerReauthNeeded(true);
+        return;
       }
-    } catch {
-      // offline or error
+      if (!res.ok) {
+        setFeedback({
+          text: data?.error || `Could not load team directory (HTTP ${res.status}).`,
+          type: 'error'
+        });
+        return;
+      }
+      markServerReauthNeeded(false);
+      setUsersList(Array.isArray(data?.users) ? (data.users as WorkspaceUser[]) : []);
+    } catch (err: any) {
+      setFeedback({
+        text: navigator.onLine
+          ? `Unable to reach server directory (${err?.message || 'connection error'}).`
+          : 'You appear to be offline.',
+        type: 'error'
+      });
     } finally {
       setLoading(false);
     }
-  }, [buildAuthHeaders, isLocalSandbox]);
+  }, [buildAuthHeaders, isLocalSandbox, markServerReauthNeeded]);
 
   useEffect(() => {
     void fetchUsers();
@@ -128,40 +171,112 @@ export function UserManagementPanel() {
     }
   };
 
-  const handleCreateUser = async (e: React.FormEvent) => {
+  const handleReconnectSession = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
+    if (!/^\d{4}$/.test(reconnectPin)) {
+      setFeedback({ text: 'Please enter your valid 4-digit PIN to reconnect your server session.', type: 'error' });
+      return;
+    }
+    setReconnecting(true);
+    try {
+      const res = await reverifyActiveSession(reconnectPin);
+      if (!res.ok) {
+        setFeedback({ text: res.error || 'Could not reconnect server session.', type: 'error' });
+        return;
+      }
+      setReconnectPin('');
+      setFeedback({ text: 'Cloud workspace server session reconnected!', type: 'success' });
+      await fetchUsers();
+    } finally {
+      setReconnecting(false);
+    }
+  };
+
+  const handleCreateUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submittingCreate) return;
+    setFeedback(null);
+
     if (!navigator.onLine) {
       setFeedback({ text: 'Internet connection is required to sync new user accounts to the database server.', type: 'error' });
       return;
     }
 
+    const cleanFullName = fullName.trim();
+    const cleanUsername = username.trim().toLowerCase();
+    const cleanPin = pin.trim();
+
+    if (cleanFullName.length < 2) {
+      setFeedback({ text: 'Full name must be at least 2 characters.', type: 'error' });
+      return;
+    }
+    if (!/^[a-z0-9._-]{3,32}$/.test(cleanUsername)) {
+      setFeedback({ text: 'Username must be 3–32 characters (letters, numbers, dot, underscore, or hyphen).', type: 'error' });
+      return;
+    }
+    if (!/^\d{4}$/.test(cleanPin)) {
+      setFeedback({ text: 'Initial login PIN must be exactly 4 numeric digits.', type: 'error' });
+      return;
+    }
+
+    setSubmittingCreate(true);
     try {
       const res = await fetch('/api/users', {
         method: 'POST',
         credentials: 'include',
         headers: buildAuthHeaders(true),
-        body: JSON.stringify({ fullName, username, pin, role })
+        body: JSON.stringify({
+          fullName: cleanFullName,
+          username: cleanUsername,
+          pin: cleanPin,
+          role
+        })
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setFeedback({ text: data.error || 'Failed to create user.', type: 'error' });
+      const { data } = await parseJsonSafely(res);
+
+      if (res.status === 401) {
+        markServerReauthNeeded(true);
+        setFeedback({
+          text: 'Your server session needs PIN verification before creating accounts. Enter your 4-digit PIN above to reconnect.',
+          type: 'error'
+        });
         return;
       }
 
-      const roleLabel = ROLE_OPTIONS.find(r => r.value === data.user.role)?.label || data.user.role;
+      if (!res.ok) {
+        setFeedback({
+          text: data?.error || `Server error creating user account (HTTP ${res.status}).`,
+          type: 'error'
+        });
+        return;
+      }
+
+      if (!data?.user) {
+        setFeedback({ text: 'Unexpected server response while creating user account. Please refresh.', type: 'error' });
+        return;
+      }
+
+      const createdUser = data.user as WorkspaceUser;
+      const roleLabel = ROLE_OPTIONS.find(r => r.value === createdUser.role)?.label || createdUser.role;
       setFullName('');
       setUsername('');
       setPin('');
       setRole('finance_secretary');
       setShowCreateForm(false);
+      setUsersList((prev) => [...prev.filter(u => u.id !== createdUser.id), createdUser]);
       setFeedback({
-        text: `Account @${data.user.username} (${roleLabel}) synced to server! Share Workspace ID "${tenant?.id}" and initial PIN so they can sign in and set their secret PIN.`,
+        text: `Account @${createdUser.username} (${roleLabel}) synced to server! Share Workspace ID "${tenant?.id}" and initial PIN so they can sign in and set their secret PIN.`,
         type: 'success'
       });
       await fetchUsers();
-    } catch {
-      setFeedback({ text: 'Network error creating user account.', type: 'error' });
+    } catch (err: any) {
+      setFeedback({
+        text: `Unable to reach the server to create user account (${err?.message || 'connection failed'}). Please check your connection and try again.`,
+        type: 'error'
+      });
+    } finally {
+      setSubmittingCreate(false);
     }
   };
 
@@ -174,16 +289,21 @@ export function UserManagementPanel() {
         headers: buildAuthHeaders(true),
         body: JSON.stringify({ role: nextRole })
       });
-      const data = await res.json();
+      const { data } = await parseJsonSafely(res);
+      if (res.status === 401) {
+        markServerReauthNeeded(true);
+        setFeedback({ text: 'Server session expired. Re-enter your 4-digit PIN above to update roles.', type: 'error' });
+        return;
+      }
       if (!res.ok) {
-        setFeedback({ text: data.error || 'Failed to update role.', type: 'error' });
+        setFeedback({ text: data?.error || `Failed to update role (HTTP ${res.status}).`, type: 'error' });
         return;
       }
       const roleLabel = ROLE_OPTIONS.find(r => r.value === nextRole)?.label || nextRole;
       setFeedback({ text: `Updated ${target.fullName}'s role to ${roleLabel}.`, type: 'success' });
       await fetchUsers();
-    } catch {
-      setFeedback({ text: 'Network error updating role.', type: 'error' });
+    } catch (err: any) {
+      setFeedback({ text: `Unable to reach server while updating role (${err?.message || 'connection failed'}).`, type: 'error' });
     }
   };
 
@@ -196,14 +316,19 @@ export function UserManagementPanel() {
         headers: buildAuthHeaders(true),
         body: JSON.stringify({ isActive: !target.isActive })
       });
-      const data = await res.json();
+      const { data } = await parseJsonSafely(res);
+      if (res.status === 401) {
+        markServerReauthNeeded(true);
+        setFeedback({ text: 'Server session expired. Re-enter your 4-digit PIN above to continue.', type: 'error' });
+        return;
+      }
       if (!res.ok) {
-        setFeedback({ text: data.error || 'Failed to update status.', type: 'error' });
+        setFeedback({ text: data?.error || `Failed to update status (HTTP ${res.status}).`, type: 'error' });
         return;
       }
       await fetchUsers();
-    } catch {
-      setFeedback({ text: 'Network error updating user status.', type: 'error' });
+    } catch (err: any) {
+      setFeedback({ text: `Unable to reach server while updating status (${err?.message || 'connection failed'}).`, type: 'error' });
     }
   };
 
@@ -220,9 +345,14 @@ export function UserManagementPanel() {
         headers: buildAuthHeaders(true),
         body: JSON.stringify({ pin: newPinValue })
       });
-      const data = await res.json();
+      const { data } = await parseJsonSafely(res);
+      if (res.status === 401) {
+        markServerReauthNeeded(true);
+        setFeedback({ text: 'Server session expired. Re-enter your 4-digit PIN above to reset PINs.', type: 'error' });
+        return;
+      }
       if (!res.ok) {
-        setFeedback({ text: data.error || 'Failed to reset PIN.', type: 'error' });
+        setFeedback({ text: data?.error || `Failed to reset PIN (HTTP ${res.status}).`, type: 'error' });
         return;
       }
       setResetPinUserId(null);
@@ -232,8 +362,8 @@ export function UserManagementPanel() {
         type: 'success'
       });
       await fetchUsers();
-    } catch {
-      setFeedback({ text: 'Network error updating PIN.', type: 'error' });
+    } catch (err: any) {
+      setFeedback({ text: `Unable to reach server while resetting PIN (${err?.message || 'connection failed'}).`, type: 'error' });
     }
   };
 
@@ -248,15 +378,20 @@ export function UserManagementPanel() {
         credentials: 'include',
         headers: buildAuthHeaders(false)
       });
-      const data = await res.json();
+      const { data } = await parseJsonSafely(res);
+      if (res.status === 401) {
+        markServerReauthNeeded(true);
+        setFeedback({ text: 'Server session expired. Re-enter your 4-digit PIN above to remove accounts.', type: 'error' });
+        return;
+      }
       if (!res.ok) {
-        setFeedback({ text: data.error || 'Failed to delete user.', type: 'error' });
+        setFeedback({ text: data?.error || `Failed to delete user (HTTP ${res.status}).`, type: 'error' });
         return;
       }
       setFeedback({ text: `Removed account @${target.username}.`, type: 'success' });
       await fetchUsers();
-    } catch {
-      setFeedback({ text: 'Network error deleting user.', type: 'error' });
+    } catch (err: any) {
+      setFeedback({ text: `Unable to reach server while deleting user (${err?.message || 'connection failed'}).`, type: 'error' });
     }
   };
 
@@ -366,6 +501,39 @@ export function UserManagementPanel() {
           </div>
         ) : (
           <div className="space-y-4">
+            {needsServerReauth && (
+              <form
+                onSubmit={handleReconnectSession}
+                className="bg-amber-950/30 border border-amber-500/35 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+              >
+                <div className="text-xs text-amber-200 space-y-0.5">
+                  <p className="font-bold text-amber-300">Server Session Verification Needed</p>
+                  <p className="text-[11px] text-amber-200/80">
+                    Re-enter your 4-digit PIN for <span className="font-mono font-bold">@{user?.username}</span> to authorize account creation &amp; cloud sync.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <input
+                    required
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={4}
+                    value={reconnectPin}
+                    onChange={(e) => setReconnectPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                    placeholder="••••"
+                    className="w-20 bg-midnight-950 border border-amber-500/40 rounded-lg px-2 py-1.5 text-xs text-center font-black tracking-[0.35em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                  />
+                  <button
+                    type="submit"
+                    disabled={reconnecting}
+                    className="px-3.5 py-1.5 bg-gold-500 hover:bg-gold-600 disabled:opacity-50 text-midnight-950 font-bold text-xs rounded-lg transition cursor-pointer"
+                  >
+                    {reconnecting ? 'Verifying...' : 'Reconnect'}
+                  </button>
+                </div>
+              </form>
+            )}
+
             {feedback && (
               <div
                 className={`p-3 rounded-lg text-xs font-semibold border ${
@@ -479,9 +647,10 @@ export function UserManagementPanel() {
                 <div className="flex justify-end">
                   <button
                     type="submit"
-                    className="bg-gold-500 hover:bg-gold-600 text-midnight-950 font-bold px-4 py-2 rounded-lg text-xs transition cursor-pointer"
+                    disabled={submittingCreate}
+                    className="bg-gold-500 hover:bg-gold-600 disabled:opacity-50 text-midnight-950 font-bold px-4 py-2 rounded-lg text-xs transition cursor-pointer"
                   >
-                    Create &amp; Sync Credentials
+                    {submittingCreate ? 'Creating Account...' : 'Create & Sync Credentials'}
                   </button>
                 </div>
               </form>

@@ -132,14 +132,29 @@ async function startServer() {
   console.log(`[Church Master Pro Server] Database engine: ${engine} (D1 ID: ${D1_DATABASE_ID})`);
 
   // Route all /api/* requests through the unified Cloudflare D1-compatible API core
+  const HOP_BY_HOP_HEADERS = new Set([
+    'connection',
+    'keep-alive',
+    'proxy-authenticate',
+    'proxy-authorization',
+    'te',
+    'trailer',
+    'transfer-encoding',
+    'upgrade',
+    'content-length',
+    'expect'
+  ]);
+
   app.all('/api/*', async (req, res) => {
     try {
-      const protocol = req.protocol || 'http';
-      const host = req.get('host') || 'localhost:3000';
+      const forwardedProto = req.get('x-forwarded-proto')?.split(',')[0]?.trim();
+      const protocol = forwardedProto || req.protocol || 'http';
+      const host = req.get('x-forwarded-host')?.split(',')[0]?.trim() || req.get('host') || 'localhost:3000';
       const fullUrl = `${protocol}://${host}${req.originalUrl}`;
 
       const headers = new Headers();
       for (const [key, value] of Object.entries(req.headers)) {
+        if (HOP_BY_HOP_HEADERS.has(key.toLowerCase())) continue;
         if (typeof value === 'string') {
           headers.set(key, value);
         } else if (Array.isArray(value)) {
@@ -148,7 +163,10 @@ async function startServer() {
       }
 
       const hasBody = !['GET', 'HEAD'].includes(req.method.toUpperCase());
-      const bodyBuffer = hasBody && Buffer.isBuffer(req.body) ? new Uint8Array(req.body) : undefined;
+      const bodyBuffer =
+        hasBody && Buffer.isBuffer(req.body) && req.body.length > 0
+          ? new Uint8Array(req.body)
+          : undefined;
 
       const webRequest = new Request(fullUrl, {
         method: req.method,
@@ -163,9 +181,20 @@ async function startServer() {
       });
 
       res.status(webResponse.status);
+      const setCookies =
+        typeof (webResponse.headers as any).getSetCookie === 'function'
+          ? ((webResponse.headers as any).getSetCookie() as string[])
+          : [];
       webResponse.headers.forEach((val, key) => {
+        if (key.toLowerCase() === 'set-cookie') return;
         res.setHeader(key, val);
       });
+      if (setCookies.length > 0) {
+        res.setHeader('Set-Cookie', setCookies);
+      } else {
+        const singleCookie = webResponse.headers.get('set-cookie');
+        if (singleCookie) res.setHeader('Set-Cookie', singleCookie);
+      }
       const respBuf = Buffer.from(await webResponse.arrayBuffer());
       res.send(respBuf);
     } catch (err) {

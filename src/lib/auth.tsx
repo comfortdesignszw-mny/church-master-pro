@@ -273,6 +273,20 @@ async function verifyOfflinePinVerifier(pin: string, verifier: string): Promise<
 
 let inMemoryBearerToken: string | null = null;
 
+async function parseResponseJson<T = Record<string, any>>(
+  res: Response
+): Promise<{ data: T | null; rawText: string; isJson: boolean }> {
+  const rawText = await res.text();
+  if (!rawText) {
+    return { data: null, rawText: '', isJson: false };
+  }
+  try {
+    return { data: JSON.parse(rawText) as T, rawText, isJson: true };
+  } catch {
+    return { data: null, rawText, isJson: false };
+  }
+}
+
 interface AuthContextValue {
   user: WorkspaceUser | null;
   tenant: WorkspaceTenant | null;
@@ -281,6 +295,9 @@ interface AuthContextValue {
   isOfflineSession: boolean;
   isLocalSandbox: boolean;
   isSessionExpired: boolean;
+  needsServerReauth: boolean;
+  markServerReauthNeeded: (needed?: boolean) => void;
+  reverifyActiveSession: (pin: string) => Promise<{ ok: boolean; error?: string }>;
   expiredSessionMeta: { tenantId: string; username: string; fullName: string } | null;
   knownWorkspaces: KnownWorkspaceMeta[];
   syncState: SyncStatusState;
@@ -332,6 +349,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const [isOfflineSession, setIsOfflineSession] = useState(false);
   const [isLocalSandbox, setIsLocalSandbox] = useState(() => Boolean(!isExpired && stored?.tenant?.id === 'LOCAL-SANDBOX'));
+  const [needsServerReauth, setNeedsServerReauth] = useState(false);
   const [knownWorkspaces, setKnownWorkspaces] = useState<KnownWorkspaceMeta[]>(() => loadKnownWorkspaces());
 
   const [syncState, setSyncState] = useState<SyncStatusState>({
@@ -345,6 +363,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const tenantRef = useRef<WorkspaceTenant | null>(tenant);
   userRef.current = user;
   tenantRef.current = tenant;
+
+  const markServerReauthNeeded = useCallback((needed = true) => {
+    if (needed) {
+      inMemoryBearerToken = null;
+    }
+    setNeedsServerReauth(needed);
+  }, []);
 
   // Initialize active DB & restore server session token from HttpOnly cookie if active session exists
   useEffect(() => {
@@ -363,12 +388,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       } else {
         switchActiveDatabase(stored.tenant.id);
         if (navigator.onLine) {
-          fetch('/api/auth/me', { credentials: 'include' })
+          fetch('/api/auth/me', {
+            credentials: 'include',
+            headers: {
+              'X-Requested-With': 'XMLHttpRequest',
+              ...(inMemoryBearerToken ? { Authorization: `Bearer ${inMemoryBearerToken}` } : {})
+            }
+          })
             .then(async (res) => {
+              if (res.status === 401) {
+                inMemoryBearerToken = null;
+                setNeedsServerReauth(true);
+                return;
+              }
               if (!res.ok) return;
-              const data = await res.json();
+              const { data } = await parseResponseJson(res);
               if (data?.token && data?.user && data?.tenant) {
                 inMemoryBearerToken = data.token;
+                setNeedsServerReauth(false);
                 setUser(data.user);
                 setTenant(data.tenant);
                 userRef.current = data.user;
@@ -469,6 +506,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     });
 
     if (res.ok) {
+      setNeedsServerReauth(false);
       setSyncState({
         status: 'synced',
         lastSyncedAt: res.serverTime || new Date().toISOString(),
@@ -476,6 +514,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         errorMessage: null
       });
     } else {
+      if (res.error && (res.error.includes('401') || res.error.toLowerCase().includes('unauthorized'))) {
+        inMemoryBearerToken = null;
+        setNeedsServerReauth(true);
+      }
       setSyncState(prev => ({
         status: navigator.onLine ? 'error' : 'offline',
         lastSyncedAt: prev.lastSyncedAt,
@@ -556,12 +598,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         })
       });
 
-      const data = await res.json();
-      if (!res.ok) {
-        return { ok: false, error: data.error || 'Failed to create workspace' };
+      const { data } = await parseResponseJson(res);
+      if (!res.ok || !data?.token || !data?.tenant || !data?.user) {
+        return {
+          ok: false,
+          error: data?.error || `Server error creating workspace (HTTP ${res.status})`
+        };
       }
 
       inMemoryBearerToken = data.token;
+      setNeedsServerReauth(false);
       const createdTenant = data.tenant as WorkspaceTenant;
       const createdUser = data.user as WorkspaceUser;
 
@@ -635,12 +681,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           })
         });
 
-        const data = await res.json();
+        const { data, isJson } = await parseResponseJson(res);
         if (!res.ok) {
-          return { ok: false, error: data.error || 'Authentication failed' };
+          if (res.status >= 500 && !isJson) {
+            throw new Error(`Server temporarily unavailable (${res.status})`);
+          }
+          return {
+            ok: false,
+            error: data?.error || (res.status === 401 ? 'Invalid Workspace ID, username, or PIN.' : `Authentication failed (HTTP ${res.status})`)
+          };
+        }
+        if (!data?.token || !data?.tenant || !data?.user) {
+          return { ok: false, error: 'Invalid server authentication response.' };
         }
 
         inMemoryBearerToken = data.token;
+        setNeedsServerReauth(false);
         const loggedTenant = data.tenant as WorkspaceTenant;
         const loggedUser = data.user as WorkspaceUser;
 
@@ -755,6 +811,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return result;
   };
 
+  const reverifyActiveSession: AuthContextValue['reverifyActiveSession'] = async (pin) => {
+    const activeUser = userRef.current;
+    const activeTenant = tenantRef.current;
+    if (!activeUser || !activeTenant || activeTenant.id === 'LOCAL-SANDBOX') {
+      return { ok: false, error: 'No cloud workspace session active.' };
+    }
+    const result = await loginToWorkspace({
+      tenantId: activeTenant.id,
+      username: activeUser.username,
+      pin
+    });
+    if (result.ok) {
+      setNeedsServerReauth(false);
+    }
+    return result;
+  };
+
   const enterLocalSandbox = useCallback(() => {
     inMemoryBearerToken = null;
     switchActiveDatabase(null);
@@ -866,9 +939,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         },
         body: JSON.stringify({ action, currentPin, newPin })
       });
-      const data = await res.json();
+      const { data } = await parseResponseJson(res);
       if (!res.ok) {
-        return { ok: false, error: data.error || 'Failed to update PIN.' };
+        if (res.status === 401) {
+          setNeedsServerReauth(true);
+        }
+        return { ok: false, error: data?.error || `Failed to update PIN (HTTP ${res.status}).` };
       }
 
       const updatedUser = (data.user || { ...activeUser, mustChangePin: false }) as WorkspaceUser;
@@ -933,6 +1009,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         isOfflineSession,
         isLocalSandbox,
         isSessionExpired,
+        needsServerReauth,
+        markServerReauthNeeded,
+        reverifyActiveSession,
         expiredSessionMeta,
         knownWorkspaces,
         syncState,

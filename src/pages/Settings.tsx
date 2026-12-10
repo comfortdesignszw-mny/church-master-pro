@@ -448,8 +448,8 @@ export function Settings() {
     try {
       if (!isLocalSandbox) {
         const token = getAuthToken();
-        if (!token || !navigator.onLine) {
-          showNotice('error', 'An active online Admin session is required to wipe a Cloudflare D1 workspace.');
+        if (!navigator.onLine) {
+          showNotice('error', 'An online Admin session is required to wipe a cloud workspace.');
           setIsWiping(false);
           return;
         }
@@ -463,8 +463,14 @@ export function Settings() {
           }
         });
         if (!res.ok) {
-          const data = await res.json().catch(() => ({}));
-          showNotice('error', data.error || 'Failed to wipe cloud database.');
+          const raw = await res.text().catch(() => '');
+          let errMsg = '';
+          try {
+            errMsg = (JSON.parse(raw) as { error?: string })?.error || '';
+          } catch {
+            errMsg = '';
+          }
+          showNotice('error', errMsg || `Failed to wipe cloud database (HTTP ${res.status}).`);
           setIsWiping(false);
           return;
         }

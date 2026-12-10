@@ -43,18 +43,46 @@ export interface AuthSessionClaims {
 
 const VALID_ROLES: ReadonlySet<string> = new Set(['admin', 'secretary', 'finance_secretary', 'accountant', 'standard']);
 
-// In-memory random fallback secret (per-process) if SESSION_SECRET env var is not configured
-let inMemoryFallbackSecret: string | null = null;
-function getSigningSecret(provided?: string): string {
+// Cached runtime signing secret (sourced from env.SESSION_SECRET or persisted in server_secrets)
+let cachedRuntimeSecret: string | null = null;
+async function resolveSigningSecret(db: D1DatabaseLike, provided?: string): Promise<string> {
   if (provided && provided.trim().length >= 16) {
     return provided.trim();
   }
-  if (!inMemoryFallbackSecret) {
+  if (cachedRuntimeSecret) {
+    return cachedRuntimeSecret;
+  }
+
+  try {
+    const existing = await db
+      .prepare('SELECT value FROM server_secrets WHERE key = ?')
+      .bind('session_signing_secret')
+      .first<{ value?: string }>();
+    if (existing?.value && existing.value.length >= 32) {
+      cachedRuntimeSecret = existing.value;
+      return cachedRuntimeSecret;
+    }
+
     const bytes = new Uint8Array(32);
     crypto.getRandomValues(bytes);
-    inMemoryFallbackSecret = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+    const generated = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+    await db
+      .prepare('INSERT OR IGNORE INTO server_secrets (key, value, created_at) VALUES (?, ?, ?)')
+      .bind('session_signing_secret', generated, new Date().toISOString())
+      .run();
+
+    const stored = await db
+      .prepare('SELECT value FROM server_secrets WHERE key = ?')
+      .bind('session_signing_secret')
+      .first<{ value?: string }>();
+    cachedRuntimeSecret = stored?.value && stored.value.length >= 32 ? stored.value : generated;
+    return cachedRuntimeSecret;
+  } catch {
+    const bytes = new Uint8Array(32);
+    crypto.getRandomValues(bytes);
+    cachedRuntimeSecret = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+    return cachedRuntimeSecret;
   }
-  return inMemoryFallbackSecret;
 }
 
 const encoder = new TextEncoder();
@@ -305,6 +333,11 @@ function validatePin(raw: string): string | null {
 }
 
 const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS server_secrets (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS tenants (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -592,7 +625,7 @@ async function authenticateRequest(
 
   if (!token) return null;
 
-  const secret = getSigningSecret(ctx.sessionSecret);
+  const secret = await resolveSigningSecret(ctx.db, ctx.sessionSecret);
   const claims = await verifySessionToken(token, secret);
   if (!claims) return null;
 
@@ -765,7 +798,8 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         role: 'admin',
         exp: Date.now() + 1000 * 60 * 60 * 24 * 7 // 7 days
       };
-      const token = await signSessionToken(claims, getSigningSecret(ctx.sessionSecret));
+      const secret = await resolveSigningSecret(ctx.db, ctx.sessionSecret);
+      const token = await signSessionToken(claims, secret);
 
       return jsonResponse({
         token,
@@ -847,7 +881,8 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         role,
         exp: Date.now() + 1000 * 60 * 60 * 24 * 7
       };
-      const token = await signSessionToken(claims, getSigningSecret(ctx.sessionSecret));
+      const secret = await resolveSigningSecret(ctx.db, ctx.sessionSecret);
+      const token = await signSessionToken(claims, secret);
 
       return jsonResponse({
         token,
