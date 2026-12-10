@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db, type Transaction } from "@/db";
-import { ArrowDownRight, ArrowUpRight, Plus, Wallet, Download, FileSpreadsheet, Lock, Users, Calendar, Filter, Building2 } from "lucide-react";
+import { ArrowDownRight, ArrowUpRight, Plus, Wallet, Download, FileSpreadsheet, Lock, Users, Calendar, Filter, Building2, History } from "lucide-react";
 import { format } from "date-fns";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
@@ -100,6 +100,7 @@ export function Accounting() {
   const [perUserMonth, setPerUserMonth] = useState<string>('all');
   const [perUserEvent, setPerUserEvent] = useState<string>('all');
   const [perUserContributor, setPerUserContributor] = useState<string>('all');
+  const [historyFilter, setHistoryFilter] = useState<string>('all');
 
   useEffect(() => {
     if (searchParams.get('add') === 'true') {
@@ -1525,67 +1526,139 @@ export function Accounting() {
     )}
 
       {/* Transaction History */}
-      <div className="bg-midnight-900 border border-midnight-800 rounded-xl overflow-hidden neon-glow">
-        <div className="px-4 md:px-6 py-4 md:py-5 border-b border-midnight-800">
-          <h3 className="text-base md:text-lg font-bold text-slate-200">Transaction History</h3>
-        </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs md:text-sm whitespace-nowrap">
-            <thead className="bg-midnight-950 text-slate-400 font-semibold text-[9px] md:text-[10px] uppercase tracking-wider">
-              <tr>
-                <th className="px-6 py-4 border-b border-midnight-800">Date</th>
-                <th className="px-6 py-4 border-b border-midnight-800">Type</th>
-                <th className="px-6 py-4 border-b border-midnight-800">Category</th>
-                <th className="px-6 py-4 border-b border-midnight-800">Contributor / Member</th>
-                <th className="px-6 py-4 border-b border-midnight-800 text-right">Amount</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-midnight-800 text-slate-300">
-              {transactions.length === 0 ? (
-                <tr>
-                  <td colSpan={5} className="px-6 py-8 text-center text-slate-500">
-                    No transactions recorded yet.
-                  </td>
-                </tr>
-              ) : (
-                transactions.map((t) => {
-                  const matchedMember = t.memberId ? members.find(m => m.id === t.memberId) : null;
-                  return (
-                    <tr key={t.id} className="hover:bg-midnight-800/50 transition">
-                      <td className="px-6 py-4 tabular-nums">{format(parseLocalDateSafe(t.date), 'MMM dd, yyyy')}</td>
-                      <td className="px-6 py-4">
-                        <span className={`inline-flex items-center px-2 py-1 rounded text-xs font-medium ${
-                          t.type === 'income' ? 'bg-emerald-900/40 text-emerald-400' : 'bg-rose-900/40 text-rose-400'
-                        }`}>
-                          {t.type}
-                        </span>
-                      </td>
-                      <td className="px-6 py-4">
-                        {t.category}
-                        {t.notes && <span className="ml-2 text-slate-500 text-xs">({t.notes})</span>}
-                      </td>
-                      <td className="px-6 py-4">
-                        {matchedMember ? (
-                          <span className="text-white font-medium">{matchedMember.fullName}</span>
-                        ) : t.memberId === -1 ? (
-                          <span className="text-gold-400 font-medium">Collective Church Contribution</span>
-                        ) : t.type === 'income' ? (
-                          <span className="text-slate-500 italic">Anonymous Guest</span>
-                        ) : (
-                          <span className="text-slate-600">—</span>
-                        )}
-                      </td>
-                      <td className={`px-6 py-4 text-right font-medium tabular-nums ${t.type === 'income' ? 'text-emerald-400' : 'text-rose-400'}`}>
-                         {t.type === 'income' ? '+' : '-'}${t.amount.toLocaleString(undefined, {minimumFractionDigits:2})}
+      {(() => {
+        const todayMidnight = new Date();
+        todayMidnight.setHours(0, 0, 0, 0);
+        const isEventPassedLocal = (ev?: { date?: string; endDate?: string }) => {
+          if (!ev?.date) return false;
+          const start = parseLocalDateSafe(ev.date);
+          start.setHours(0, 0, 0, 0);
+          const end = ev.endDate ? parseLocalDateSafe(ev.endDate) : start;
+          end.setHours(0, 0, 0, 0);
+          return todayMidnight > end;
+        };
+
+        const eventNameOptions = Array.from(new Set([
+          ...events.map(e => e.name),
+          ...transactions
+            .filter(t => t.category.endsWith(' Contribution') || t.category.endsWith(' Outgoing funds'))
+            .map(t => t.category.replace(/ (Contribution|Outgoing funds)$/, ''))
+        ])).sort((a, b) => a.localeCompare(b));
+
+        const filteredHistory = transactions.filter(t => {
+          if (historyFilter === 'all') return true;
+          const linkedEvent = t.eventId ? events.find(e => e.id === t.eventId) : events.find(e => t.category === `${e.name} Contribution` || t.category === `${e.name} Outgoing funds` || t.category === e.name);
+          const isEventTx = Boolean(linkedEvent || t.category.endsWith(' Contribution') || t.category.endsWith(' Outgoing funds'));
+          if (historyFilter === 'events-only') return isEventTx;
+          if (historyFilter === 'passed-events') return Boolean(linkedEvent && isEventPassedLocal(linkedEvent));
+          if (historyFilter.startsWith('event:')) {
+            const targetName = historyFilter.slice(6);
+            return linkedEvent?.name === targetName || t.category === `${targetName} Contribution` || t.category === `${targetName} Outgoing funds` || t.category === targetName;
+          }
+          return true;
+        });
+
+        return (
+          <div className="bg-midnight-900 border border-midnight-800 rounded-xl overflow-hidden neon-glow">
+            <div className="px-4 md:px-6 py-4 md:py-5 border-b border-midnight-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-base md:text-lg font-bold text-slate-200 flex items-center gap-2">
+                  <History className="w-4 h-4 text-gold-500 shrink-0" />
+                  <span>Transaction History</span>
+                </h3>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  Complete financial &amp; event contribution archive (including all passed events).
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={historyFilter}
+                  onChange={e => setHistoryFilter(e.target.value)}
+                  className="bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-gold-500 font-semibold"
+                >
+                  <option value="all">All Transactions ({transactions.length})</option>
+                  <option value="events-only">All Event Transactions</option>
+                  <option value="passed-events">Passed Event History</option>
+                  {eventNameOptions.map(evName => (
+                    <option key={evName} value={`event:${evName}`}>Event: {evName}</option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setViewMode('per-user')}
+                  className="inline-flex items-center gap-1.5 bg-midnight-950 hover:bg-midnight-800 border border-midnight-700 text-gold-400 px-3 py-1.5 rounded-lg text-xs font-semibold transition"
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  <span>Per-User Event Analysis</span>
+                </button>
+              </div>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs md:text-sm whitespace-nowrap">
+                <thead className="bg-midnight-950 text-slate-400 font-semibold text-[9px] md:text-[10px] uppercase tracking-wider">
+                  <tr>
+                    <th className="px-6 py-4 border-b border-midnight-800">Date</th>
+                    <th className="px-6 py-4 border-b border-midnight-800">Type</th>
+                    <th className="px-6 py-4 border-b border-midnight-800">Category / Event</th>
+                    <th className="px-6 py-4 border-b border-midnight-800">Contributor / Member</th>
+                    <th className="px-6 py-4 border-b border-midnight-800 text-right">Amount</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-midnight-800 text-slate-300">
+                  {filteredHistory.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="px-6 py-8 text-center text-slate-500">
+                        {transactions.length === 0 ? 'No transactions recorded yet.' : 'No transactions match this history filter.'}
                       </td>
                     </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-      </div>
+                  ) : (
+                    filteredHistory.map((t) => {
+                      const matchedMember = t.memberId ? members.find(m => m.id === t.memberId) : null;
+                      const matchedEvent = t.eventId ? events.find(e => e.id === t.eventId) : events.find(e => t.category === `${e.name} Contribution` || t.category === `${e.name} Outgoing funds`);
+                      const passedEvent = matchedEvent && isEventPassedLocal(matchedEvent);
+                      return (
+                        <tr key={t.id} className="hover:bg-midnight-800/50 transition">
+                          <td className="px-6 py-4 tabular-nums">{format(parseLocalDateSafe(t.date), 'MMM dd, yyyy')}</td>
+                          <td className="px-6 py-4">
+                            <span className={`inline-flex items-center px-2 py-1 rounded text-xs font-medium ${
+                              t.type === 'income' ? 'bg-emerald-900/40 text-emerald-400' : 'bg-rose-900/40 text-rose-400'
+                            }`}>
+                              {t.type}
+                            </span>
+                          </td>
+                          <td className="px-6 py-4">
+                            <span>{t.category}</span>
+                            {passedEvent && (
+                              <span className="ml-2 inline-flex items-center px-1.5 py-0.5 rounded bg-midnight-800 border border-midnight-700 text-[10px] font-semibold text-slate-400">
+                                Passed Event
+                              </span>
+                            )}
+                            {t.notes && <span className="ml-2 text-slate-500 text-xs">({t.notes})</span>}
+                          </td>
+                          <td className="px-6 py-4">
+                            {matchedMember ? (
+                              <span className="text-white font-medium">{matchedMember.fullName}</span>
+                            ) : t.memberId === -1 ? (
+                              <span className="text-gold-400 font-medium">Collective Church Contribution</span>
+                            ) : t.type === 'income' ? (
+                              <span className="text-slate-500 italic">Anonymous Guest</span>
+                            ) : (
+                              <span className="text-slate-600">—</span>
+                            )}
+                          </td>
+                          <td className={`px-6 py-4 text-right font-medium tabular-nums ${t.type === 'income' ? 'text-emerald-400' : 'text-rose-400'}`}>
+                             {t.type === 'income' ? '+' : '-'}${t.amount.toLocaleString(undefined, {minimumFractionDigits:2})}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        );
+      })()}
       </>
       )}
     </div>

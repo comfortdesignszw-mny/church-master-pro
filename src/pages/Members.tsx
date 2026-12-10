@@ -1,11 +1,27 @@
 import React, { useState, useEffect, useMemo } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db, type Member } from "@/db";
-import { Download, Plus, FileSpreadsheet, Edit2, Trash2, Share2, CheckCircle2, Search, Upload, Contact, Lock } from "lucide-react";
+import { Download, Plus, FileSpreadsheet, Edit2, Trash2, Share2, CheckCircle2, Search, Upload, Contact, Lock, History } from "lucide-react";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
+
+const parseLocalDate = (dateStr?: string): Date | null => {
+  if (!dateStr) return null;
+  const parts = dateStr.split('-').map(Number);
+  if (parts.length !== 3 || parts.some(isNaN)) return null;
+  return new Date(parts[0], parts[1] - 1, parts[2], 0, 0, 0, 0);
+};
+
+const isEventPassed = (ev: { date?: string; endDate?: string }): boolean => {
+  const start = parseLocalDate(ev.date);
+  if (!start) return true;
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const end = parseLocalDate(ev.endDate) || start;
+  return today > end;
+};
 
 export function Members() {
   const { permissions } = useAuth();
@@ -232,16 +248,23 @@ export function Members() {
   };
 
   // --- Dynamic Contribution Categories for matrix ---
-  // A dynamic column must represent:
-  // - Either a structured ChurchEvent
-  // - Or a random custom Category (like Tithes, Sunday Offering, Building Fund) recorded for members
+  // Include only active/upcoming events (passed events are archived in Accounts -> Transaction History)
+  // plus non-event general income categories (e.g. Tithes, Sunday Collections, Building Fund).
+  const activeEvents = useMemo(
+    () => events.filter(ev => !isEventPassed(ev)),
+    [events]
+  );
+  const passedEventsCount = events.length - activeEvents.length;
+
   const memberIncomes = transactions.filter(t => t.type === 'income' && t.memberId != null);
-  const uniqueIncomesCategories = Array.from(new Set(memberIncomes.map(t => t.category)));
+  const uniqueGeneralCategories = Array.from(
+    new Set(memberIncomes.filter(t => t.eventId == null).map(t => t.category))
+  );
 
   const analysisColumns: { key: string; name: string; target?: number; eventId?: number | null }[] = [];
 
-  // Add all scheduled events
-  events.forEach(ev => {
+  // Add only active/upcoming scheduled events
+  activeEvents.forEach(ev => {
     analysisColumns.push({
       key: `event_${ev.id}`,
       name: ev.name,
@@ -250,8 +273,8 @@ export function Members() {
     });
   });
 
-  // Add other income categories not represented by event name contributions
-  uniqueIncomesCategories.forEach(cat => {
+  // Add other general income categories not represented by any event (active or passed)
+  uniqueGeneralCategories.forEach(cat => {
     const isEventContribution = events.some(ev => `${ev.name} Contribution` === cat || ev.name === cat);
     if (!isEventContribution) {
       analysisColumns.push({
@@ -718,7 +741,20 @@ export function Members() {
         <div className="px-4 md:px-6 py-4 md:py-5 border-b border-midnight-800 flex flex-col md:flex-row justify-between items-start md:items-center bg-midnight-950/20 gap-4">
           <div>
             <h3 className="text-base md:text-lg font-bold text-white">Member Contribution Analysis</h3>
-            <p className="text-[10px] md:text-xs text-slate-400 mt-1">Matrix tracker showing individual contributions toward events and church categories.</p>
+            <p className="text-[10px] md:text-xs text-slate-400 mt-1">
+              Matrix tracker for active &amp; upcoming events and church categories.
+            </p>
+            {passedEventsCount > 0 && (
+              <Link
+                to="/accounting"
+                className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-gold-400 hover:text-gold-300 mt-1.5 transition-colors"
+              >
+                <History className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {passedEventsCount} passed event{passedEventsCount === 1 ? '' : 's'} removed from matrix — view history in Accounts → Transaction History
+                </span>
+              </Link>
+            )}
           </div>
           <div className="flex items-center gap-2 w-full md:w-auto">
             <button 
@@ -741,8 +777,17 @@ export function Members() {
         </div>
         <div className="overflow-x-auto custom-scrollbar">
           {analysisColumns.length === 0 ? (
-            <div className="px-4 md:px-6 py-8 md:py-10 text-center text-slate-500 text-xs md:text-sm font-semibold">
-              No categories/events recorded yet. Create an event or record a member transaction.
+            <div className="px-4 md:px-6 py-8 md:py-10 text-center text-slate-500 text-xs md:text-sm font-semibold space-y-2">
+              <p>No active events or general contribution categories to analyze right now.</p>
+              {passedEventsCount > 0 && (
+                <Link
+                  to="/accounting"
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-gold-400 hover:text-gold-300 transition-colors"
+                >
+                  <History className="w-3.5 h-3.5" />
+                  View passed event contribution history in Accounts → Transaction History
+                </Link>
+              )}
             </div>
           ) : members.length === 0 ? (
             <div className="px-4 md:px-6 py-8 md:py-10 text-center text-slate-500 text-xs md:text-sm font-semibold">
@@ -790,9 +835,9 @@ export function Members() {
                         totalMemberDonations += totalContributionForEvent;
 
                         return (
-                          <td key={col.key} className="px-3 py-2 md:px-6 md:py-4 text-center">
+                          <td key={col.key} className="px-3 py-2 md:px-6 md:py-4 text-center tabular-nums">
                             {totalContributionForEvent > 0 ? (
-                              <span className="inline-flex items-center px-1.5 md:px-2.5 py-0.5 rounded-full text-[9px] md:text-xs font-bold bg-emerald-950/70 text-emerald-400 border border-emerald-500/20 shadow-sm animate-pulse">
+                              <span className="inline-flex items-center px-1.5 md:px-2.5 py-0.5 rounded-full text-[9px] md:text-xs font-bold bg-emerald-950/70 text-emerald-400 border border-emerald-500/20 shadow-sm">
                                 ${totalContributionForEvent.toLocaleString(undefined, {minimumFractionDigits: 2})}
                               </span>
                             ) : (
@@ -801,7 +846,7 @@ export function Members() {
                           </td>
                         );
                       })}
-                      <td className="px-3 py-2 md:px-6 md:py-4 text-right font-black text-gold-400 sticky right-0 bg-midnight-900 border-l border-midnight-800/40 z-10 shadow-[-4px_0_10px_rgba(0,0,0,0.1)]">
+                      <td className="px-3 py-2 md:px-6 md:py-4 text-right font-black text-gold-400 tabular-nums sticky right-0 bg-midnight-900 border-l border-midnight-800/40 z-10 shadow-[-4px_0_10px_rgba(0,0,0,0.1)]">
                         ${totalMemberDonations.toLocaleString(undefined, {minimumFractionDigits: 2})}
                       </td>
                     </tr>
@@ -828,7 +873,7 @@ export function Members() {
                     }, 0);
 
                     return (
-                      <td key={col.key} className="px-3 py-2 md:px-6 md:py-4 text-center">
+                      <td key={col.key} className="px-3 py-2 md:px-6 md:py-4 text-center tabular-nums">
                         {colTotal > 0 ? (
                           <span className="font-bold text-emerald-400 whitespace-nowrap text-[10px] md:text-sm">
                             ${colTotal.toLocaleString(undefined, {minimumFractionDigits: 2})}
