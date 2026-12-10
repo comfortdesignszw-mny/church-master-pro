@@ -8,6 +8,7 @@ export type SyncTableName =
   | 'events'
   | 'transactions'
   | 'settings_church'
+  | 'settings_personal'
   | 'bible_interactions'
   | 'study_notes'
   | 'study_topics'
@@ -197,13 +198,15 @@ async function verifySessionToken(token: string, secret: string): Promise<AuthSe
 
 export function canMutateTable(role: UserRole, table: SyncTableName): boolean {
   if (role === 'admin') return true;
+  if (table === 'settings_personal') return true;
+  if (table === 'bible_versions') return true;
   if (role === 'secretary') {
     return table !== 'transactions';
   }
   if (role === 'accountant') {
     return table === 'transactions';
   }
-  return false; // 'standard' is strictly read-only across the platform
+  return false; // 'standard' is read-only on church administration & accounting records
 }
 
 function jsonResponse(data: unknown, status = 200): Response {
@@ -265,6 +268,10 @@ const SCHEMA_STATEMENTS = [
     username TEXT NOT NULL,
     pin_hash TEXT NOT NULL,
     role TEXT NOT NULL CHECK(role IN ('admin', 'secretary', 'accountant', 'standard')),
+    profile_image TEXT DEFAULT '',
+    phone TEXT DEFAULT '',
+    email TEXT DEFAULT '',
+    position TEXT DEFAULT '',
     is_active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -390,6 +397,20 @@ const SCHEMA_STATEMENTS = [
     PRIMARY KEY (tenant_id, sync_id)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_reading_progress_tenant_updated ON reading_progress(tenant_id, updated_at)`,
+  `CREATE TABLE IF NOT EXISTS settings_personal (
+    sync_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT DEFAULT '',
+    name TEXT DEFAULT '',
+    profile_image TEXT DEFAULT '',
+    phone TEXT DEFAULT '',
+    email TEXT DEFAULT '',
+    position TEXT DEFAULT '',
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT DEFAULT NULL,
+    PRIMARY KEY (tenant_id, sync_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_settings_personal_tenant_updated ON settings_personal(tenant_id, updated_at)`,
   `CREATE TABLE IF NOT EXISTS bible_versions (
     sync_id TEXT NOT NULL,
     tenant_id TEXT NOT NULL,
@@ -398,11 +419,27 @@ const SCHEMA_STATEMENTS = [
     version_name TEXT NOT NULL,
     language TEXT DEFAULT 'English',
     books_json TEXT DEFAULT '{}',
+    chunk_count INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL,
     deleted_at TEXT DEFAULT NULL,
     PRIMARY KEY (tenant_id, sync_id)
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_bible_versions_tenant_updated ON bible_versions(tenant_id, updated_at)`
+  `CREATE INDEX IF NOT EXISTS idx_bible_versions_tenant_updated ON bible_versions(tenant_id, updated_at)`,
+  `CREATE TABLE IF NOT EXISTS bible_version_chunks (
+    tenant_id TEXT NOT NULL,
+    version_sync_id TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    chunk_data TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, version_sync_id, chunk_index)
+  )`
+];
+
+const SCHEMA_MIGRATIONS = [
+  `ALTER TABLE users ADD COLUMN profile_image TEXT DEFAULT ''`,
+  `ALTER TABLE users ADD COLUMN phone TEXT DEFAULT ''`,
+  `ALTER TABLE users ADD COLUMN email TEXT DEFAULT ''`,
+  `ALTER TABLE users ADD COLUMN position TEXT DEFAULT ''`,
+  `ALTER TABLE bible_versions ADD COLUMN chunk_count INTEGER NOT NULL DEFAULT 0`
 ];
 
 let schemaInitialized = false;
@@ -410,6 +447,13 @@ export async function ensureSchema(db: D1DatabaseLike): Promise<void> {
   if (schemaInitialized) return;
   for (const sql of SCHEMA_STATEMENTS) {
     await db.prepare(sql).run();
+  }
+  for (const migrationSql of SCHEMA_MIGRATIONS) {
+    try {
+      await db.prepare(migrationSql).run();
+    } catch {
+      // Column already exists
+    }
   }
   schemaInitialized = true;
 }
@@ -428,7 +472,7 @@ async function authenticateRequest(
   if (!claims) return null;
 
   const dbUser = await ctx.db
-    .prepare('SELECT id, tenant_id, full_name, username, role, is_active, created_at FROM users WHERE id = ? AND tenant_id = ?')
+    .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, created_at FROM users WHERE id = ? AND tenant_id = ?')
     .bind(claims.userId, claims.tenantId)
     .first<Record<string, unknown>>();
 
@@ -453,6 +497,10 @@ function formatPublicUser(row: Record<string, unknown>) {
     fullName: String(row.full_name),
     username: String(row.username),
     role: String(row.role) as UserRole,
+    profileImage: String(row.profile_image || ''),
+    phone: String(row.phone || ''),
+    email: String(row.email || ''),
+    position: String(row.position || ''),
     isActive: Number(row.is_active) === 1,
     createdAt: String(row.created_at || '')
   };
@@ -600,6 +648,10 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
           fullName,
           username,
           role: 'admin' as UserRole,
+          profileImage: '',
+          phone: '',
+          email: '',
+          position: 'Church Admin',
           isActive: true,
           createdAt: now
         },
@@ -643,7 +695,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       }
 
       const dbUser = await ctx.db
-        .prepare('SELECT id, tenant_id, full_name, username, pin_hash, role, is_active, created_at FROM users WHERE tenant_id = ? AND username = ?')
+        .prepare('SELECT id, tenant_id, full_name, username, pin_hash, role, profile_image, phone, email, position, is_active, created_at FROM users WHERE tenant_id = ? AND username = ?')
         .bind(tenantId, username)
         .first<Record<string, unknown>>();
 
@@ -705,16 +757,13 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       });
     }
 
-    // 6. List Users in Tenant (Admin Only)
+    // 6. List Users in Tenant (Workspace Directory for Authenticated Users)
     if (path === '/api/users' && method === 'GET') {
       const auth = await authenticateRequest(request, ctx);
       if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
-      if (auth.claims.role !== 'admin') {
-        return jsonResponse({ error: 'Forbidden: Only Church Admins can manage user accounts.' }, 403);
-      }
 
       const res = await ctx.db
-        .prepare('SELECT id, tenant_id, full_name, username, role, is_active, created_at FROM users WHERE tenant_id = ? ORDER BY created_at ASC')
+        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, created_at FROM users WHERE tenant_id = ? ORDER BY created_at ASC')
         .bind(auth.claims.tenantId)
         .all<Record<string, unknown>>();
 
@@ -779,6 +828,10 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
           fullName,
           username,
           role,
+          profileImage: '',
+          phone: '',
+          email: '',
+          position: '',
           isActive: true,
           createdAt: now
         }
@@ -860,7 +913,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       }
 
       const updated = await ctx.db
-        .prepare('SELECT id, tenant_id, full_name, username, role, is_active, created_at FROM users WHERE id = ? AND tenant_id = ?')
+        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, created_at FROM users WHERE id = ? AND tenant_id = ?')
         .bind(targetId, auth.claims.tenantId)
         .first<Record<string, unknown>>();
 
@@ -920,6 +973,10 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
               await ctx.db.prepare('UPDATE settings_church SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
               applied.push(syncId);
               break;
+            case 'settings_personal':
+              await ctx.db.prepare('UPDATE settings_personal SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
+              applied.push(syncId);
+              break;
             case 'bible_interactions':
               await ctx.db.prepare('UPDATE bible_interactions SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
               applied.push(syncId);
@@ -937,6 +994,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
               applied.push(syncId);
               break;
             case 'bible_versions':
+              await ctx.db.prepare('DELETE FROM bible_version_chunks WHERE tenant_id = ? AND version_sync_id = ?').bind(tenantId, syncId).run();
               await ctx.db.prepare('UPDATE bible_versions SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
               applied.push(syncId);
               break;
@@ -1065,6 +1123,62 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
             applied.push(syncId);
             break;
 
+          case 'settings_personal': {
+            const targetUserId = String(payload.userId || auth.claims.userId);
+            const pName = String(payload.name || '');
+            const pImage = String(payload.profileImage || '');
+            const pPhone = String(payload.phone || '');
+            const pEmail = String(payload.email || '');
+            const pPosition = String(payload.position || '');
+
+            await ctx.db
+              .prepare(
+                `INSERT OR REPLACE INTO settings_personal
+                 (sync_id, tenant_id, user_id, name, profile_image, phone, email, position, updated_at, deleted_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+              )
+              .bind(
+                syncId,
+                tenantId,
+                targetUserId,
+                pName,
+                pImage,
+                pPhone,
+                pEmail,
+                pPosition,
+                updatedAt
+              )
+              .run();
+
+            // Propagate personal avatar & signature metadata to users table so all workspace members can see it
+            if (targetUserId === auth.claims.userId || role === 'admin') {
+              await ctx.db
+                .prepare(
+                  `UPDATE users
+                   SET full_name = COALESCE(NULLIF(?, ''), full_name),
+                       profile_image = ?,
+                       phone = ?,
+                       email = ?,
+                       position = ?,
+                       updated_at = ?
+                   WHERE id = ? AND tenant_id = ?`
+                )
+                .bind(
+                  pName,
+                  pImage,
+                  pPhone,
+                  pEmail,
+                  pPosition,
+                  updatedAt,
+                  targetUserId,
+                  tenantId
+                )
+                .run();
+            }
+            applied.push(syncId);
+            break;
+          }
+
           case 'bible_interactions':
             await ctx.db
               .prepare(
@@ -1075,7 +1189,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
               .bind(
                 syncId,
                 tenantId,
-                String(payload.version || 'SEED'),
+                String(payload.version || 'KJV'),
                 String(payload.book || 'Genesis'),
                 Number(payload.chapter || 1),
                 Number(payload.verse || 1),
@@ -1151,26 +1265,68 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
             applied.push(syncId);
             break;
 
-          case 'bible_versions':
+          case 'bible_versions': {
+            const booksJson = JSON.stringify(payload.booksData && typeof payload.booksData === 'object' ? payload.booksData : {});
+            const CHUNK_THRESHOLD = 750000;
+            const CHUNK_SIZE = 500000;
+
             await ctx.db
-              .prepare(
-                `INSERT OR REPLACE INTO bible_versions
-                 (sync_id, tenant_id, version_id, version_abbreviation, version_name, language, books_json, updated_at, deleted_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`
-              )
-              .bind(
-                syncId,
-                tenantId,
-                String(payload.versionId || payload.versionAbbreviation || ''),
-                String(payload.versionAbbreviation || ''),
-                String(payload.versionName || ''),
-                String(payload.language || 'English'),
-                JSON.stringify(payload.booksData && typeof payload.booksData === 'object' ? payload.booksData : {}),
-                updatedAt
-              )
+              .prepare('DELETE FROM bible_version_chunks WHERE tenant_id = ? AND version_sync_id = ?')
+              .bind(tenantId, syncId)
               .run();
+
+            if (booksJson.length > CHUNK_THRESHOLD) {
+              const totalChunks = Math.ceil(booksJson.length / CHUNK_SIZE);
+              for (let idx = 0; idx < totalChunks; idx++) {
+                const slice = booksJson.slice(idx * CHUNK_SIZE, (idx + 1) * CHUNK_SIZE);
+                await ctx.db
+                  .prepare(
+                    `INSERT OR REPLACE INTO bible_version_chunks (tenant_id, version_sync_id, chunk_index, chunk_data)
+                     VALUES (?, ?, ?, ?)`
+                  )
+                  .bind(tenantId, syncId, idx, slice)
+                  .run();
+              }
+
+              await ctx.db
+                .prepare(
+                  `INSERT OR REPLACE INTO bible_versions
+                   (sync_id, tenant_id, version_id, version_abbreviation, version_name, language, books_json, chunk_count, updated_at, deleted_at)
+                   VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, NULL)`
+                )
+                .bind(
+                  syncId,
+                  tenantId,
+                  String(payload.versionId || payload.versionAbbreviation || ''),
+                  String(payload.versionAbbreviation || ''),
+                  String(payload.versionName || ''),
+                  String(payload.language || 'English'),
+                  totalChunks,
+                  updatedAt
+                )
+                .run();
+            } else {
+              await ctx.db
+                .prepare(
+                  `INSERT OR REPLACE INTO bible_versions
+                   (sync_id, tenant_id, version_id, version_abbreviation, version_name, language, books_json, chunk_count, updated_at, deleted_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, NULL)`
+                )
+                .bind(
+                  syncId,
+                  tenantId,
+                  String(payload.versionId || payload.versionAbbreviation || ''),
+                  String(payload.versionAbbreviation || ''),
+                  String(payload.versionName || ''),
+                  String(payload.language || 'English'),
+                  booksJson,
+                  updatedAt
+                )
+                .run();
+            }
             applied.push(syncId);
             break;
+          }
         }
       }
 
@@ -1202,6 +1358,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
 
       const [
         settingsRows,
+        personalSettingsRows,
         memberRows,
         eventRows,
         transactionRows,
@@ -1214,6 +1371,10 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         queryTable(
           'SELECT * FROM settings_church WHERE tenant_id = ? AND updated_at > ?',
           'SELECT * FROM settings_church WHERE tenant_id = ? AND deleted_at IS NULL'
+        ),
+        queryTable(
+          'SELECT * FROM settings_personal WHERE tenant_id = ? AND updated_at > ?',
+          'SELECT * FROM settings_personal WHERE tenant_id = ? AND deleted_at IS NULL'
         ),
         queryTable(
           'SELECT * FROM members WHERE tenant_id = ? AND updated_at > ?',
@@ -1258,10 +1419,49 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         }
       };
 
+      // Reassemble chunked Bible translations stored across bible_version_chunks
+      const assembledBibleVersions = await Promise.all(
+        versionRows.map(async (r) => {
+          const syncId = String(r.sync_id);
+          const chunkCount = Number(r.chunk_count || 0);
+          let booksData: Record<string, Record<string, string[]>> = {};
+
+          if (!r.deleted_at) {
+            if (chunkCount > 0) {
+              const chunksRes = await ctx.db
+                .prepare('SELECT chunk_data FROM bible_version_chunks WHERE tenant_id = ? AND version_sync_id = ? ORDER BY chunk_index ASC')
+                .bind(tenantId, syncId)
+                .all<Record<string, unknown>>();
+              const fullJson = (chunksRes.results || []).map(c => String(c.chunk_data || '')).join('');
+              booksData = safeParseJson<Record<string, Record<string, string[]>>>(fullJson, {});
+            } else {
+              booksData = safeParseJson<Record<string, Record<string, string[]>>>(r.books_json, {});
+            }
+          }
+
+          return {
+            syncId,
+            versionId: String(r.version_id || ''),
+            versionAbbreviation: String(r.version_abbreviation || ''),
+            versionName: String(r.version_name || ''),
+            language: String(r.language || 'English'),
+            booksData,
+            updatedAt: String(r.updated_at),
+            deletedAt: r.deleted_at ? String(r.deleted_at) : null
+          };
+        })
+      );
+
+      // Reload latest dbUser after any sync push updates
+      const freshDbUser = await ctx.db
+        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, created_at FROM users WHERE id = ? AND tenant_id = ?')
+        .bind(auth.claims.userId, tenantId)
+        .first<Record<string, unknown>>();
+
       return jsonResponse({
         serverTime: new Date().toISOString(),
         tenant: formatTenant(auth.dbTenant),
-        user: formatPublicUser(auth.dbUser),
+        user: formatPublicUser(freshDbUser || auth.dbUser),
         data: {
           settings_church: settingsRows.map(r => ({
             syncId: String(r.sync_id),
@@ -1274,6 +1474,17 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
             address: String(r.address || ''),
             email: String(r.email || ''),
             venue: String(r.venue || ''),
+            updatedAt: String(r.updated_at),
+            deletedAt: r.deleted_at ? String(r.deleted_at) : null
+          })),
+          settings_personal: personalSettingsRows.map(r => ({
+            syncId: String(r.sync_id),
+            userId: String(r.user_id || ''),
+            name: String(r.name || ''),
+            profileImage: String(r.profile_image || ''),
+            phone: String(r.phone || ''),
+            email: String(r.email || ''),
+            position: String(r.position || ''),
             updatedAt: String(r.updated_at),
             deletedAt: r.deleted_at ? String(r.deleted_at) : null
           })),
@@ -1358,16 +1569,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
             updatedAt: String(r.updated_at),
             deletedAt: r.deleted_at ? String(r.deleted_at) : null
           })),
-          bible_versions: versionRows.map(r => ({
-            syncId: String(r.sync_id),
-            versionId: String(r.version_id || ''),
-            versionAbbreviation: String(r.version_abbreviation || ''),
-            versionName: String(r.version_name || ''),
-            language: String(r.language || 'English'),
-            booksData: safeParseJson<Record<string, Record<string, string[]>>>(r.books_json, {}),
-            updatedAt: String(r.updated_at),
-            deletedAt: r.deleted_at ? String(r.deleted_at) : null
-          }))
+          bible_versions: assembledBibleVersions.filter(v => v.versionAbbreviation !== 'SEED')
         }
       });
     }

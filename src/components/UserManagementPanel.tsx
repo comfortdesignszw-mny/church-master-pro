@@ -51,7 +51,7 @@ function roleBadgeStyle(role: UserRole): string {
 }
 
 export function UserManagementPanel() {
-  const { user, tenant, permissions, isLocalSandbox, getAuthToken } = useAuth();
+  const { user, tenant, permissions, isLocalSandbox, getAuthToken, syncState } = useAuth();
 
   const [usersList, setUsersList] = useState<WorkspaceUser[]>([]);
   const [loading, setLoading] = useState(false);
@@ -70,7 +70,7 @@ export function UserManagementPanel() {
 
   const fetchUsers = useCallback(async () => {
     const token = getAuthToken();
-    if (!token || !permissions.canManageUsers || isLocalSandbox) return;
+    if (!token || isLocalSandbox) return;
     setLoading(true);
     try {
       const res = await fetch('/api/users', {
@@ -85,11 +85,11 @@ export function UserManagementPanel() {
     } finally {
       setLoading(false);
     }
-  }, [getAuthToken, permissions.canManageUsers, isLocalSandbox]);
+  }, [getAuthToken, isLocalSandbox]);
 
   useEffect(() => {
     void fetchUsers();
-  }, [fetchUsers]);
+  }, [fetchUsers, syncState.lastSyncedAt, user?.profileImage]);
 
   const handleCopyTenantId = async () => {
     if (!tenant) return;
@@ -298,9 +298,52 @@ export function UserManagementPanel() {
             </span>
           </div>
         ) : !permissions.canManageUsers ? (
-          <div className="bg-midnight-950/50 border border-midnight-800 rounded-xl p-4 text-xs text-slate-400">
-            Only a <strong className="text-gold-400">Church Admin</strong> can create or modify user accounts and role
-            permissions in this workspace.
+          <div className="space-y-4">
+            <div className="bg-midnight-950/50 border border-midnight-800 rounded-xl p-4 text-xs text-slate-400">
+              Only a <strong className="text-gold-400">Church Admin</strong> can create or modify user accounts and role
+              permissions in this workspace.
+            </div>
+            {usersList.length > 0 && (
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h4 className="text-xs font-bold text-slate-300 uppercase tracking-wider">
+                    Workspace Team Directory ({usersList.length})
+                  </h4>
+                  <button
+                    type="button"
+                    onClick={() => void fetchUsers()}
+                    className="p-1.5 bg-midnight-950 border border-midnight-800 rounded-lg text-slate-400 hover:text-white transition cursor-pointer"
+                    title="Refresh directory"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {usersList.map((u) => (
+                    <div key={u.id} className="bg-midnight-950/60 border border-midnight-800 rounded-xl p-3 flex items-center gap-3">
+                      <div className="w-9 h-9 rounded-full border border-midnight-700 overflow-hidden bg-midnight-900 flex items-center justify-center shrink-0">
+                        {u.profileImage ? (
+                          <img src={u.profileImage} alt={u.fullName} className="w-full h-full object-cover" />
+                        ) : (
+                          <span className="text-xs font-bold text-gold-400 uppercase">{u.fullName.charAt(0)}</span>
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-bold text-slate-100 truncate">{u.fullName}</span>
+                          {u.id === user?.id && (
+                            <span className="text-[8px] uppercase font-black px-1.5 py-0.5 rounded bg-gold-500/15 text-gold-400">You</span>
+                          )}
+                        </div>
+                        <p className="text-[10px] font-mono text-slate-400 truncate">
+                          @{u.username}{u.position ? ` • ${u.position}` : ''}
+                        </p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         ) : (
           <div className="space-y-4">
@@ -427,20 +470,32 @@ export function UserManagementPanel() {
                   key={u.id}
                   className="bg-midnight-950/60 border border-midnight-800 rounded-xl p-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3"
                 >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-sm font-bold text-slate-100">{u.fullName}</span>
-                      <span className="text-xs font-mono text-slate-400">@{u.username}</span>
-                      {!u.isActive && (
-                        <span className="text-[9px] uppercase font-black px-2 py-0.5 rounded bg-rose-950/60 border border-rose-500/20 text-rose-400">
-                          Suspended
-                        </span>
+                  <div className="min-w-0 flex items-center gap-3">
+                    <div className="w-9 h-9 rounded-full border border-midnight-700 overflow-hidden bg-midnight-900 flex items-center justify-center shrink-0">
+                      {u.profileImage ? (
+                        <img src={u.profileImage} alt={u.fullName} className="w-full h-full object-cover" />
+                      ) : (
+                        <span className="text-xs font-bold text-gold-400 uppercase">{u.fullName.charAt(0)}</span>
                       )}
-                      {u.id === user?.id && (
-                        <span className="text-[9px] uppercase font-black px-2 py-0.5 rounded bg-gold-500/15 text-gold-400">
-                          You
-                        </span>
-                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-sm font-bold text-slate-100">{u.fullName}</span>
+                        <span className="text-xs font-mono text-slate-400">@{u.username}</span>
+                        {u.position && (
+                          <span className="text-[10px] text-slate-400 font-medium">• {u.position}</span>
+                        )}
+                        {!u.isActive && (
+                          <span className="text-[9px] uppercase font-black px-2 py-0.5 rounded bg-rose-950/60 border border-rose-500/20 text-rose-400">
+                            Suspended
+                          </span>
+                        )}
+                        {u.id === user?.id && (
+                          <span className="text-[9px] uppercase font-black px-2 py-0.5 rounded bg-gold-500/15 text-gold-400">
+                            You
+                          </span>
+                        )}
+                      </div>
                     </div>
                   </div>
 

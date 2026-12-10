@@ -23,19 +23,20 @@ export function WorkspaceAuthGate() {
     loginToWorkspace,
     reauthenticateExpiredSession,
     enterLocalSandbox,
-    isSessionExpired
+    isSessionExpired,
+    expiredSessionMeta
   } = useAuth();
 
   const [mode, setMode] = useState<'login' | 'create'>(() => (isSessionExpired ? 'login' : 'login'));
   const [isOnline, setIsOnline] = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
   const [hasLegacyData, setHasLegacyData] = useState(false);
 
-  // If session expired, load the last known workspace username & tenant ID automatically
+  // If session expired, load the expired session workspace username & tenant ID automatically
   const lastKnown = knownWorkspaces[0];
 
   // Login form state
-  const [loginTenantId, setLoginTenantId] = useState(() => lastKnown?.tenantId || '');
-  const [loginUsername, setLoginUsername] = useState(() => lastKnown?.lastUsername || '');
+  const [loginTenantId, setLoginTenantId] = useState(() => expiredSessionMeta?.tenantId || lastKnown?.tenantId || '');
+  const [loginUsername, setLoginUsername] = useState(() => expiredSessionMeta?.username || lastKnown?.lastUsername || '');
   const [loginPin, setLoginPin] = useState('');
 
   // Create workspace form state
@@ -197,15 +198,12 @@ export function WorkspaceAuthGate() {
         <div className="p-6 md:p-7 space-y-5">
           {/* Session Expired Special Alert Box */}
           {isSessionExpired && (
-            <div className="bg-amber-950/45 border-2 border-amber-500/50 rounded-xl p-4 text-center space-y-2 animate-in fade-in duration-200">
-              <span className="inline-block px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-amber-500 text-midnight-950 font-mono">
-                Security Timeout (&gt;60 Mins Inactive)
-              </span>
-              <h3 className="text-sm md:text-base font-bold text-slate-100">
-                Session expired, please enter your PIN to enter
+            <div className="bg-midnight-950/80 border border-midnight-700 rounded-xl p-4 text-center space-y-1.5 animate-in fade-in duration-200">
+              <h3 className="text-sm md:text-base font-bold text-white">
+                Session expired, please re-enter your PIN to resume
               </h3>
-              <p className="text-xs text-amber-300 font-mono">
-                Workspace: {loginTenantId || lastKnown?.tenantId} • User: @{loginUsername || lastKnown?.lastUsername}
+              <p className="text-xs text-slate-300 font-mono">
+                Workspace: {expiredSessionMeta?.tenantId || loginTenantId || lastKnown?.tenantId} • User: @{expiredSessionMeta?.username || loginUsername || lastKnown?.lastUsername}
               </p>
             </div>
           )}

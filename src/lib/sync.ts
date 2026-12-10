@@ -33,11 +33,16 @@ interface PullResponse {
     fullName: string;
     username: string;
     role: 'admin' | 'secretary' | 'accountant' | 'standard';
+    profileImage?: string;
+    phone?: string;
+    email?: string;
+    position?: string;
     isActive: boolean;
     createdAt: string;
   };
   data: {
     settings_church: Array<Record<string, unknown>>;
+    settings_personal?: Array<Record<string, unknown>>;
     members: Array<Record<string, unknown>>;
     events: Array<Record<string, unknown>>;
     transactions: Array<Record<string, unknown>>;
@@ -52,7 +57,7 @@ interface PullResponse {
 let activeSyncPromise: Promise<{ ok: boolean; error?: string }> | null = null;
 
 async function upsertBySyncId(
-  table: ChurchMasterDatabase['members'] | ChurchMasterDatabase['events'] | ChurchMasterDatabase['transactions'] | ChurchMasterDatabase['settings_church'] | ChurchMasterDatabase['bible_interactions'] | ChurchMasterDatabase['study_notes'] | ChurchMasterDatabase['study_topics'] | ChurchMasterDatabase['reading_progress'] | ChurchMasterDatabase['bible_versions'],
+  table: ChurchMasterDatabase['members'] | ChurchMasterDatabase['events'] | ChurchMasterDatabase['transactions'] | ChurchMasterDatabase['settings_church'] | ChurchMasterDatabase['settings_personal'] | ChurchMasterDatabase['bible_interactions'] | ChurchMasterDatabase['study_notes'] | ChurchMasterDatabase['study_topics'] | ChurchMasterDatabase['reading_progress'] | ChurchMasterDatabase['bible_versions'],
   syncId: string,
   record: Record<string, unknown>,
   deletedAt: string | null
@@ -92,47 +97,58 @@ export async function runCloudSync(options: {
 
   activeSyncPromise = (async () => {
     try {
-      // 1. Push local outbox mutations first
+      // 1. Push local outbox mutations first (isolate large bible_versions payloads into individual requests)
       const outboxItems = await activeDb.sync_outbox.orderBy('id').toArray();
       if (outboxItems.length > 0) {
-        const pushRes = await fetch('/api/sync/push', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`
-          },
-          body: JSON.stringify({
-            changes: outboxItems.map(item => ({
-              table: item.table,
-              op: item.op,
-              syncId: item.syncId,
-              updatedAt: item.updatedAt,
-              payload: item.payload
-            }))
-          })
-        });
+        const standardItems = outboxItems.filter(item => item.table !== 'bible_versions');
+        const bibleItems = outboxItems.filter(item => item.table === 'bible_versions');
 
-        if (!pushRes.ok) {
-          const errBody = await pushRes.json().catch(() => ({}));
-          throw new Error((errBody as { error?: string }).error || `Push sync failed (${pushRes.status})`);
-        }
+        const pushBatch = async (batch: typeof outboxItems) => {
+          if (batch.length === 0) return;
+          const pushRes = await fetch('/api/sync/push', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`
+            },
+            body: JSON.stringify({
+              changes: batch.map(item => ({
+                table: item.table,
+                op: item.op,
+                syncId: item.syncId,
+                updatedAt: item.updatedAt,
+                payload: item.payload
+              }))
+            })
+          });
 
-        const pushJson = (await pushRes.json()) as {
-          applied?: string[];
-          rejected?: Array<{ syncId: string; reason: string }>;
+          if (!pushRes.ok) {
+            const errBody = await pushRes.json().catch(() => ({}));
+            throw new Error((errBody as { error?: string }).error || `Push sync failed (${pushRes.status})`);
+          }
+
+          const pushJson = (await pushRes.json()) as {
+            applied?: string[];
+            rejected?: Array<{ syncId: string; reason: string }>;
+          };
+
+          const processedSyncIds = new Set<string>([
+            ...(pushJson.applied || []),
+            ...(pushJson.rejected || []).map(r => r.syncId)
+          ]);
+
+          const idsToRemove = batch
+            .filter(item => processedSyncIds.has(item.syncId) && item.id !== undefined)
+            .map(item => item.id as number);
+
+          if (idsToRemove.length > 0) {
+            await activeDb.sync_outbox.bulkDelete(idsToRemove);
+          }
         };
 
-        const processedSyncIds = new Set<string>([
-          ...(pushJson.applied || []),
-          ...(pushJson.rejected || []).map(r => r.syncId)
-        ]);
-
-        const idsToRemove = outboxItems
-          .filter(item => processedSyncIds.has(item.syncId) && item.id !== undefined)
-          .map(item => item.id as number);
-
-        if (idsToRemove.length > 0) {
-          await activeDb.sync_outbox.bulkDelete(idsToRemove);
+        await pushBatch(standardItems);
+        for (const bibleItem of bibleItems) {
+          await pushBatch([bibleItem]);
         }
       }
 
@@ -178,6 +194,24 @@ export async function runCloudSync(options: {
               address: String(r.address || ''),
               email: String(r.email || ''),
               venue: String(r.venue || ''),
+              updatedAt: String(r.updatedAt || '')
+            },
+            (r.deletedAt as string | null) || null
+          );
+        }
+
+        for (const r of pulled.data.settings_personal || []) {
+          await upsertBySyncId(
+            activeDb.settings_personal,
+            String(r.syncId),
+            {
+              syncId: String(r.syncId),
+              userId: String(r.userId || ''),
+              name: String(r.name || ''),
+              profileImage: String(r.profileImage || ''),
+              phone: String(r.phone || ''),
+              email: String(r.email || ''),
+              position: String(r.position || ''),
               updatedAt: String(r.updatedAt || '')
             },
             (r.deletedAt as string | null) || null
@@ -264,7 +298,7 @@ export async function runCloudSync(options: {
             String(r.syncId),
             {
               syncId: String(r.syncId),
-              version: String(r.version || 'SEED'),
+              version: String(r.version || 'KJV'),
               book: String(r.book || 'Genesis'),
               chapter: Number(r.chapter || 1),
               verse: Number(r.verse || 1),
@@ -336,13 +370,20 @@ export async function runCloudSync(options: {
         }
 
         for (const r of pulled.data.bible_versions || []) {
+          const abbr = String(r.versionAbbreviation || '');
+          if (abbr === 'SEED') continue;
+          const existingByAbbr = await activeDb.bible_versions.where('versionAbbreviation').equals(abbr).first();
+          const recordSyncId = String(r.syncId);
+          if (existingByAbbr && existingByAbbr.syncId !== recordSyncId && existingByAbbr.id !== undefined) {
+            await activeDb.bible_versions.delete(existingByAbbr.id);
+          }
           await upsertBySyncId(
             activeDb.bible_versions,
-            String(r.syncId),
+            recordSyncId,
             {
-              syncId: String(r.syncId),
-              versionId: String(r.versionId || r.versionAbbreviation || ''),
-              versionAbbreviation: String(r.versionAbbreviation || ''),
+              syncId: recordSyncId,
+              versionId: String(r.versionId || abbr),
+              versionAbbreviation: abbr,
               versionName: String(r.versionName || ''),
               language: String(r.language || 'English'),
               booksData: (r.booksData as Record<string, Record<string, string[]>>) || {},

@@ -24,6 +24,10 @@ CREATE TABLE IF NOT EXISTS users (
   username TEXT NOT NULL,
   pin_hash TEXT NOT NULL,
   role TEXT NOT NULL CHECK(role IN ('admin', 'secretary', 'accountant', 'standard')),
+  profile_image TEXT DEFAULT '',
+  phone TEXT DEFAULT '',
+  email TEXT DEFAULT '',
+  position TEXT DEFAULT '',
   is_active INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -167,6 +171,22 @@ CREATE TABLE IF NOT EXISTS reading_progress (
 
 CREATE INDEX IF NOT EXISTS idx_reading_progress_tenant_updated ON reading_progress(tenant_id, updated_at);
 
+CREATE TABLE IF NOT EXISTS settings_personal (
+  sync_id TEXT NOT NULL,
+  tenant_id TEXT NOT NULL,
+  user_id TEXT DEFAULT '',
+  name TEXT DEFAULT '',
+  profile_image TEXT DEFAULT '',
+  phone TEXT DEFAULT '',
+  email TEXT DEFAULT '',
+  position TEXT DEFAULT '',
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT DEFAULT NULL,
+  PRIMARY KEY (tenant_id, sync_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_settings_personal_tenant_updated ON settings_personal(tenant_id, updated_at);
+
 CREATE TABLE IF NOT EXISTS bible_versions (
   sync_id TEXT NOT NULL,
   tenant_id TEXT NOT NULL,
@@ -175,9 +195,18 @@ CREATE TABLE IF NOT EXISTS bible_versions (
   version_name TEXT NOT NULL,
   language TEXT DEFAULT 'English',
   books_json TEXT DEFAULT '{}',
+  chunk_count INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL,
   deleted_at TEXT DEFAULT NULL,
   PRIMARY KEY (tenant_id, sync_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_bible_versions_tenant_updated ON bible_versions(tenant_id, updated_at);
+
+CREATE TABLE IF NOT EXISTS bible_version_chunks (
+  tenant_id TEXT NOT NULL,
+  version_sync_id TEXT NOT NULL,
+  chunk_index INTEGER NOT NULL,
+  chunk_data TEXT NOT NULL,
+  PRIMARY KEY (tenant_id, version_sync_id, chunk_index)
+);

@@ -6,10 +6,22 @@ import { useLiveQuery } from "dexie-react-hooks";
 import { db } from "@/db";
 import { useAuth } from "@/lib/auth";
 import {
-  Lock, Delete, Download, Menu, Moon, Sun, Sparkles,
+  Download, Menu, Moon, Sun, Sparkles,
   Search, Users, Calendar, Coins, X, Cloud, CloudOff,
-  RefreshCw, LogOut, AlertCircle
+  RefreshCw, LogOut, AlertCircle, Bell, BellRing, Volume2, VolumeX, CheckCheck, Trash2, BookOpen, Gift
 } from "lucide-react";
+import {
+  dispatchPushNotification,
+  loadNotifications,
+  markNotificationRead,
+  markAllNotificationsRead,
+  clearAllNotifications,
+  isNotificationSoundEnabled,
+  setNotificationSoundEnabled,
+  requestPushPermission,
+  NOTIFICATIONS_EVENT,
+  type AppAlertItem
+} from "@/lib/notifications";
 
 export function AppLayout() {
   const { isAuthenticated, tenant, user } = useAuth();
@@ -31,17 +43,34 @@ function AuthenticatedShell() {
     isLocalSandbox,
     syncState,
     syncNow,
-    verifyActivePin,
     logout
   } = useAuth();
 
   const [showBibleStudyBanner, setShowBibleStudyBanner] = useState(false);
-  const settingsPersonal = useLiveQuery(() => db.settings_personal.toCollection().last(), [tenant?.id]);
+  const settingsPersonal = useLiveQuery(
+    async () => {
+      if (user?.id) {
+        const match = await db.settings_personal.where('userId').equals(user.id).last();
+        if (match) return match;
+      }
+      return db.settings_personal.toCollection().last();
+    },
+    [tenant?.id, user?.id]
+  );
   const settingsChurch = useLiveQuery(() => db.settings_church.toCollection().last(), [tenant?.id]);
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     return (localStorage.getItem('cm_theme') as 'dark' | 'light') || 'dark';
   });
+
+  // Notifications status bar state
+  const [alerts, setAlerts] = useState<AppAlertItem[]>(() => loadNotifications(tenant?.id));
+  const [showAlertsDrawer, setShowAlertsDrawer] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => isNotificationSoundEnabled());
+  const [pushPerm, setPushPerm] = useState<string>(() =>
+    typeof window !== 'undefined' && 'Notification' in window ? Notification.permission : 'unsupported'
+  );
+  const alertsDropdownRef = useRef<HTMLDivElement>(null);
 
   // Global search states & db metrics queries
   const [searchQuery, setSearchQuery] = useState("");
@@ -52,16 +81,48 @@ function AuthenticatedShell() {
   const eventsList = useLiveQuery(() => db.events.toArray(), [tenant?.id]) || [];
   const transactionsList = useLiveQuery(() => db.transactions.toArray(), [tenant?.id]) || [];
 
-  // Reset and collapse search dropdown on click-away mousedown
+  // Reset and collapse dropdowns on click-away mousedown
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
       if (searchDropdownRef.current && !searchDropdownRef.current.contains(event.target as Node)) {
         setShowSearchResults(false);
       }
+      if (alertsDropdownRef.current && !alertsDropdownRef.current.contains(event.target as Node)) {
+        setShowAlertsDrawer(false);
+      }
     }
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
+
+  // Subscribe to notifications store changes & service worker click navigation
+  useEffect(() => {
+    setAlerts(loadNotifications(tenant?.id));
+    const onNotifUpdate = () => setAlerts(loadNotifications(tenant?.id));
+    const onNavEvent = (e: Event) => {
+      const detail = (e as CustomEvent<{ route?: string }>).detail;
+      if (detail?.route) navigate(detail.route);
+    };
+    const onSwMessage = (e: MessageEvent) => {
+      if (e.data?.type === 'NOTIFICATION_NAVIGATE' && e.data?.route) {
+        navigate(e.data.route);
+      }
+    };
+
+    window.addEventListener(NOTIFICATIONS_EVENT, onNotifUpdate);
+    window.addEventListener('cm-navigate-route', onNavEvent);
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', onSwMessage);
+    }
+
+    return () => {
+      window.removeEventListener(NOTIFICATIONS_EVENT, onNotifUpdate);
+      window.removeEventListener('cm-navigate-route', onNavEvent);
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', onSwMessage);
+      }
+    };
+  }, [tenant?.id, navigate]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -104,14 +165,12 @@ function AuthenticatedShell() {
   // Check for upcoming event reminders and birthdays every minute while the app is open
   useEffect(() => {
     if ('Notification' in window && Notification.permission === 'default') {
-      Notification.requestPermission();
+      void requestPushPermission().then(res => setPushPerm(res));
     }
 
     const tenantPrefix = tenant?.id || 'local';
 
     const checkNotifications = async () => {
-      if (!('Notification' in window) || Notification.permission !== 'granted') return;
-
       const now = new Date();
       const allEvents = await db.events.toArray();
       const upcomingEvents = allEvents.filter(e => {
@@ -141,19 +200,23 @@ function AuthenticatedShell() {
         return false;
       });
 
-      upcomingEvents.forEach(e => {
-        new Notification('Upcoming Event Reminder', {
+      for (const e of upcomingEvents) {
+        await dispatchPushNotification({
+          tenantId: tenant?.id,
+          title: 'Upcoming Event Reminder',
           body: `${e.name} is starting ${e.time ? 'at ' + e.time : 'soon'}!`,
-          icon: '/pwa-192x192.png'
+          category: 'event',
+          route: `/events?eventId=${e.id}`,
+          tag: `event-rem-${tenantPrefix}-${e.id}-${now.toISOString().split('T')[0]}`
         });
-      });
+      }
 
       const allMembers = await db.members.toArray();
       const currentMonth = now.getMonth() + 1;
       const currentDay = now.getDate();
       const currentYear = now.getFullYear();
 
-      allMembers.forEach(m => {
+      for (const m of allMembers) {
         if (m.dob) {
           const dobParts = m.dob.split('-');
           if (dobParts.length === 3) {
@@ -164,19 +227,23 @@ function AuthenticatedShell() {
               const bdayKey = `birthday_reminded_${tenantPrefix}_${m.id}_${currentYear}`;
               if (!localStorage.getItem(bdayKey)) {
                 localStorage.setItem(bdayKey, 'true');
-                new Notification('Birthday Alert! 🎉', {
+                await dispatchPushNotification({
+                  tenantId: tenant?.id,
+                  title: 'Birthday Alert! 🎉',
                   body: `Today is ${m.fullName}'s birthday! Wish them well!`,
-                  icon: '/pwa-192x192.png'
+                  category: 'birthday',
+                  route: '/members',
+                  tag: `bday-${tenantPrefix}-${m.id}-${currentYear}`
                 });
               }
             }
           }
         }
-      });
+      }
     };
 
-    const interval = setInterval(checkNotifications, 1000 * 60);
-    const initialTimer = setTimeout(checkNotifications, 5000);
+    const interval = setInterval(() => void checkNotifications(), 1000 * 60);
+    const initialTimer = setTimeout(() => void checkNotifications(), 5000);
 
     return () => {
       clearInterval(interval);
@@ -215,46 +282,42 @@ function AuthenticatedShell() {
     setIsInstallable(false);
   };
 
-  // Daily Bible study reminder check loop
+  // Daily Bible study push reminder check loop
   useEffect(() => {
-    const checkBibleStudyReminder = () => {
+    const tenantPrefix = tenant?.id || 'local';
+    const checkBibleStudyReminder = async () => {
       const todayStr = new Date().toISOString().split('T')[0];
-      const bibleReminderKey = `bible_study_reminded_${todayStr}`;
+      const bibleReminderKey = `bible_study_reminded_${tenantPrefix}_${todayStr}`;
 
       if (!localStorage.getItem(bibleReminderKey)) {
         setShowBibleStudyBanner(true);
-
-        if ('Notification' in window && Notification.permission === 'granted') {
-          try {
-            const notify = new Notification('Bible Study Reminder 📖', {
-              body: 'Have you found time to commit yourself to learning about the word of God? Take a few minutes to read the Word!!',
-              icon: '/pwa-192x192.png',
-              tag: 'daily-bible-reminder'
-            });
-
-            notify.onclick = () => {
-              window.focus();
-              navigate('/bible-study');
-              setShowBibleStudyBanner(false);
-              localStorage.setItem(bibleReminderKey, 'true');
-              notify.close();
-            };
-          } catch (err) {
-            console.error("HTML5 Notification error:", err);
-          }
+        const pushedKey = `bible_study_pushed_${tenantPrefix}_${todayStr}`;
+        if (!localStorage.getItem(pushedKey)) {
+          localStorage.setItem(pushedKey, 'true');
+          await dispatchPushNotification({
+            tenantId: tenant?.id,
+            title: 'Bible Study Reminder 📖',
+            body: 'Have you found time to commit yourself to learning about the word of God? Take a few minutes to read the Word!',
+            category: 'bible',
+            route: '/bible-study',
+            tag: `daily-bible-reminder-${tenantPrefix}-${todayStr}`
+          });
         }
       }
     };
 
-    const startTimer = setTimeout(checkBibleStudyReminder, 4000);
-    const checkInterval = setInterval(checkBibleStudyReminder, 1000 * 60 * 5);
+    const startTimer = setTimeout(() => void checkBibleStudyReminder(), 3500);
+    const checkInterval = setInterval(() => void checkBibleStudyReminder(), 1000 * 60 * 5);
 
     return () => {
       clearTimeout(startTimer);
       clearInterval(checkInterval);
     };
-  }, [navigate]);
+  }, [tenant?.id]);
 
+  const unreadAlertsCount = alerts.filter(a => !a.read).length;
+  const activeChurchLogo = settingsChurch?.logo || tenant?.logo || "";
+  const activeAvatar = settingsPersonal?.profileImage || user?.profileImage || "";
   const displayChurchName = settingsChurch?.name || tenant?.name || "Apostolic Faith Church";
   const displaySubtitle = settingsChurch?.district
     ? `${settingsChurch.district}${settingsChurch.province ? ` • ${settingsChurch.province}` : ''}${settingsChurch.branch ? ` • ${settingsChurch.branch}` : ''}`
@@ -272,9 +335,9 @@ function AuthenticatedShell() {
             >
               <Menu className="w-6 h-6" />
             </button>
-            {settingsChurch?.logo ? (
+            {activeChurchLogo ? (
               <img
-                src={settingsChurch.logo}
+                src={activeChurchLogo}
                 alt="Church logo"
                 className="w-8 h-8 md:w-10 md:h-10 object-contain rounded-md border border-midnight-700 bg-midnight-950 p-0.5 shrink-0 hidden sm:block"
               />
@@ -504,18 +567,166 @@ function AuthenticatedShell() {
 
 
 
+            {/* Status Bar Push Notifications & Alerts Center */}
+            <div className="relative" ref={alertsDropdownRef}>
+              <button
+                type="button"
+                onClick={() => setShowAlertsDrawer(prev => !prev)}
+                className={`relative p-1.5 md:p-2 rounded border flex items-center justify-center transition cursor-pointer ${
+                  unreadAlertsCount > 0
+                    ? 'bg-gold-500/10 border-gold-500/35 text-gold-400 hover:bg-gold-500/20'
+                    : 'bg-midnight-950 border-midnight-800 text-slate-400 hover:text-gold-400 hover:bg-midnight-900'
+                }`}
+                title="Notifications & Reminders"
+              >
+                {unreadAlertsCount > 0 ? (
+                  <BellRing className="w-4 h-4 animate-pulse text-gold-400" />
+                ) : (
+                  <Bell className="w-4 h-4" />
+                )}
+                {unreadAlertsCount > 0 && (
+                  <span className="absolute -top-1.5 -right-1.5 min-w-[17px] h-[17px] px-1 rounded-full bg-rose-500 text-white text-[9px] font-black flex items-center justify-center shadow-md border border-midnight-950">
+                    {unreadAlertsCount > 9 ? '9+' : unreadAlertsCount}
+                  </span>
+                )}
+              </button>
+
+              {showAlertsDrawer && (
+                <div className="absolute right-0 top-full mt-2 w-80 sm:w-96 bg-midnight-900 border border-midnight-700 rounded-xl shadow-[0_24px_60px_rgba(0,0,0,0.85)] z-[210] overflow-hidden backdrop-blur-md">
+                  <div className="px-4 py-3 border-b border-midnight-800 bg-midnight-950/80 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Bell className="w-4 h-4 text-gold-400" />
+                      <span className="text-xs font-black uppercase tracking-wider text-slate-100">
+                        Alerts & Push Center
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = !soundEnabled;
+                          setSoundEnabled(next);
+                          setNotificationSoundEnabled(next);
+                        }}
+                        className="p-1.5 rounded bg-midnight-900 border border-midnight-800 text-slate-400 hover:text-gold-400 transition cursor-pointer"
+                        title={soundEnabled ? 'Mute notification chime' : 'Enable notification chime'}
+                      >
+                        {soundEnabled ? <Volume2 className="w-3.5 h-3.5 text-emerald-400" /> : <VolumeX className="w-3.5 h-3.5 text-slate-500" />}
+                      </button>
+                      {unreadAlertsCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => markAllNotificationsRead(tenant?.id)}
+                          className="p-1.5 rounded bg-midnight-900 border border-midnight-800 text-slate-400 hover:text-emerald-400 transition cursor-pointer"
+                          title="Mark all as read"
+                        >
+                          <CheckCheck className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      {alerts.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => clearAllNotifications(tenant?.id)}
+                          className="p-1.5 rounded bg-midnight-900 border border-midnight-800 text-slate-400 hover:text-rose-400 transition cursor-pointer"
+                          title="Clear notification history"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {pushPerm !== 'granted' && pushPerm !== 'unsupported' && (
+                    <div className="px-4 py-2.5 bg-gold-500/10 border-b border-gold-500/20 flex items-center justify-between gap-2">
+                      <span className="text-[10px] text-gold-300 font-semibold leading-snug">
+                        Enable device push alerts for Bible study, events & birthdays.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const res = await requestPushPermission();
+                          setPushPerm(res);
+                          if (res === 'granted') {
+                            await dispatchPushNotification({
+                              tenantId: tenant?.id,
+                              title: 'Push Alerts Enabled',
+                              body: 'You will now receive push notifications with sound alerts.',
+                              category: 'system',
+                              route: '/'
+                            });
+                          }
+                        }}
+                        className="px-2.5 py-1 bg-gold-500 hover:bg-gold-400 text-midnight-950 rounded text-[10px] font-black uppercase shrink-0 cursor-pointer"
+                      >
+                        Enable
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="max-h-80 overflow-y-auto divide-y divide-midnight-800/70 custom-scrollbar">
+                    {alerts.length === 0 ? (
+                      <div className="p-6 text-center space-y-1">
+                        <Bell className="w-6 h-6 text-slate-600 mx-auto" />
+                        <p className="text-xs text-slate-400 font-medium">No alerts yet</p>
+                        <p className="text-[10px] text-slate-500">Bible study reminders, event alerts & birthdays will appear here.</p>
+                      </div>
+                    ) : (
+                      alerts.map(item => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            markNotificationRead(tenant?.id, item.id);
+                            setShowAlertsDrawer(false);
+                            navigate(item.route || '/');
+                          }}
+                          className={`w-full text-left px-4 py-3 hover:bg-midnight-950/70 transition flex items-start gap-3 cursor-pointer ${
+                            !item.read ? 'bg-gold-500/5' : ''
+                          }`}
+                        >
+                          <div className="w-7 h-7 rounded-full bg-midnight-950 border border-midnight-800 flex items-center justify-center shrink-0 mt-0.5">
+                            {item.category === 'bible' ? (
+                              <BookOpen className="w-3.5 h-3.5 text-gold-400" />
+                            ) : item.category === 'event' ? (
+                              <Calendar className="w-3.5 h-3.5 text-blue-400" />
+                            ) : item.category === 'birthday' ? (
+                              <Gift className="w-3.5 h-3.5 text-pink-400" />
+                            ) : (
+                              <Bell className="w-3.5 h-3.5 text-emerald-400" />
+                            )}
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <p className={`text-xs font-bold truncate ${!item.read ? 'text-white' : 'text-slate-300'}`}>
+                                {item.title}
+                              </p>
+                              {!item.read && <span className="w-2 h-2 rounded-full bg-gold-400 shrink-0" />}
+                            </div>
+                            <p className="text-[11px] text-slate-400 line-clamp-2 mt-0.5">{item.body}</p>
+                            <p className="text-[9px] text-slate-500 font-mono mt-1">
+                              {new Date(item.createdAt).toLocaleString()}
+                            </p>
+                          </div>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
             <div className="text-right hidden sm:block">
               <p className="text-[9px] text-slate-500 uppercase font-bold tracking-wider">{permissions.roleLabel}</p>
               <p className="text-xs md:text-sm font-medium text-gold-500 truncate max-w-[110px] md:max-w-[170px]">
-                {user?.fullName || settingsPersonal?.name || "Member"}
+                {settingsPersonal?.name || user?.fullName || "Member"}
               </p>
             </div>
             <div className="w-8 h-8 md:w-9 md:h-9 rounded-full border-2 border-midnight-800 overflow-hidden bg-midnight-800 flex items-center justify-center shrink-0">
-              {settingsPersonal?.profileImage ? (
-                <img src={settingsPersonal.profileImage} alt="" className="w-full h-full object-cover" />
+              {activeAvatar ? (
+                <img src={activeAvatar} alt="" className="w-full h-full object-cover" />
               ) : (
                 <div className="w-full h-full bg-gradient-to-br from-midnight-700 to-midnight-900 flex items-center justify-center text-[10px] md:text-xs font-bold text-white uppercase">
-                  {(user?.fullName || settingsPersonal?.name || "A").charAt(0)}
+                  {(settingsPersonal?.name || user?.fullName || "A").charAt(0)}
                 </div>
               )}
             </div>
@@ -570,7 +781,8 @@ function AuthenticatedShell() {
                 <button
                   onClick={() => {
                     const todayStr = new Date().toISOString().split('T')[0];
-                    localStorage.setItem(`bible_study_reminded_${todayStr}`, 'true');
+                    const tenantPrefix = tenant?.id || 'local';
+                    localStorage.setItem(`bible_study_reminded_${tenantPrefix}_${todayStr}`, 'true');
                     setShowBibleStudyBanner(false);
                   }}
                   className="px-3 py-1.5 text-[10px] uppercase font-black text-slate-500 hover:text-slate-300 transition cursor-pointer font-mono"
@@ -580,7 +792,8 @@ function AuthenticatedShell() {
                 <button
                   onClick={() => {
                     const todayStr = new Date().toISOString().split('T')[0];
-                    localStorage.setItem(`bible_study_reminded_${todayStr}`, 'true');
+                    const tenantPrefix = tenant?.id || 'local';
+                    localStorage.setItem(`bible_study_reminded_${tenantPrefix}_${todayStr}`, 'true');
                     setShowBibleStudyBanner(false);
                     navigate('/bible-study');
                   }}

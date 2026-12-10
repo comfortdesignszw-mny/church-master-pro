@@ -17,11 +17,22 @@ export function Settings() {
     permissions,
     isLocalSandbox,
     getAuthToken,
+    updateActiveUserProfile,
+    updateActiveTenantProfile,
     syncNow
   } = useAuth();
 
   const churchSettings = useLiveQuery(() => db.settings_church.toCollection().last(), [tenant?.id]);
-  const personalSettings = useLiveQuery(() => db.settings_personal.toCollection().last(), [tenant?.id]);
+  const personalSettings = useLiveQuery(
+    async () => {
+      if (user?.id) {
+        const match = await db.settings_personal.where('userId').equals(user.id).last();
+        if (match) return match;
+      }
+      return db.settings_personal.toCollection().last();
+    },
+    [tenant?.id, user?.id]
+  );
 
   const [churchForm, setChurchForm] = useState({
     name: tenant?.name || "",
@@ -37,13 +48,18 @@ export function Settings() {
 
   const [personalForm, setPersonalForm] = useState({
     name: user?.fullName || "",
-    phone: "",
-    email: "",
-    position: permissions.roleLabel,
-    profileImage: ""
+    phone: user?.phone || "",
+    email: user?.email || "",
+    position: user?.position || permissions.roleLabel,
+    profileImage: user?.profileImage || ""
   });
 
   const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [uploadingType, setUploadingType] = useState<'church' | 'personal' | null>(null);
+
+  // Track latest applied server/DB timestamps so 15s background sync does not overwrite local edits
+  const lastChurchStampRef = useRef<string>("");
+  const lastPersonalStampRef = useRef<string>("");
 
   // Data Actions
   const [showWipeModal, setShowWipeModal] = useState(false);
@@ -53,71 +69,91 @@ export function Settings() {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
+    const stamp = churchSettings
+      ? `db:${churchSettings.id}:${churchSettings.updatedAt || ''}:${(churchSettings.logo || '').length}`
+      : tenant
+        ? `tenant:${tenant.id}:${tenant.updatedAt || ''}:${(tenant.logo || '').length}`
+        : '';
+    if (!stamp || stamp === lastChurchStampRef.current) return;
+    lastChurchStampRef.current = stamp;
+
     if (churchSettings) {
       setChurchForm({
         name: churchSettings.name || tenant?.name || "",
-        branch: churchSettings.branch || "",
-        district: churchSettings.district || "",
-        province: churchSettings.province || "",
-        phone: churchSettings.phone || "",
-        address: churchSettings.address || "",
-        email: churchSettings.email || "",
-        venue: churchSettings.venue || "",
-        logo: churchSettings.logo || ""
+        branch: churchSettings.branch || tenant?.branch || "",
+        district: churchSettings.district || tenant?.district || "",
+        province: churchSettings.province || tenant?.province || "",
+        phone: churchSettings.phone || tenant?.phone || "",
+        address: churchSettings.address || tenant?.address || "",
+        email: churchSettings.email || tenant?.email || "",
+        venue: churchSettings.venue || tenant?.venue || "",
+        logo: churchSettings.logo || tenant?.logo || ""
       });
     } else if (tenant) {
-      setChurchForm(prev => ({
-        ...prev,
-        name: prev.name || tenant.name || "",
-        branch: prev.branch || tenant.branch || "",
-        district: prev.district || tenant.district || "",
-        province: prev.province || tenant.province || "",
-        venue: prev.venue || tenant.venue || "",
-        logo: prev.logo || tenant.logo || ""
-      }));
+      setChurchForm({
+        name: tenant.name || "",
+        branch: tenant.branch || "",
+        district: tenant.district || "",
+        province: tenant.province || "",
+        phone: tenant.phone || "",
+        address: tenant.address || "",
+        email: tenant.email || "",
+        venue: tenant.venue || "",
+        logo: tenant.logo || ""
+      });
     }
   }, [churchSettings, tenant]);
 
   useEffect(() => {
+    const stamp = personalSettings
+      ? `db:${personalSettings.id}:${personalSettings.updatedAt || ''}:${(personalSettings.profileImage || '').length}`
+      : user
+        ? `user:${user.id}:${(user.profileImage || '').length}:${user.fullName}`
+        : '';
+    if (!stamp || stamp === lastPersonalStampRef.current) return;
+    lastPersonalStampRef.current = stamp;
+
     if (personalSettings) {
       setPersonalForm({
         name: personalSettings.name || user?.fullName || "",
-        phone: personalSettings.phone || "",
-        email: personalSettings.email || "",
-        position: personalSettings.position || permissions.roleLabel,
-        profileImage: personalSettings.profileImage || ""
+        phone: personalSettings.phone || user?.phone || "",
+        email: personalSettings.email || user?.email || "",
+        position: personalSettings.position || user?.position || permissions.roleLabel,
+        profileImage: personalSettings.profileImage || user?.profileImage || ""
       });
     } else if (user) {
-      setPersonalForm(prev => ({
-        ...prev,
-        name: prev.name || user.fullName,
-        position: prev.position || permissions.roleLabel
-      }));
+      setPersonalForm({
+        name: user.fullName || "",
+        phone: user.phone || "",
+        email: user.email || "",
+        position: user.position || permissions.roleLabel,
+        profileImage: user.profileImage || ""
+      });
     }
   }, [personalSettings, user, permissions.roleLabel]);
 
   const showNotice = (type: 'success' | 'error', text: string) => {
     setStatusMessage({ type, text });
-    setTimeout(() => setStatusMessage(null), 4000);
+    setTimeout(() => setStatusMessage(null), 5000);
   };
 
-  const resizeAndCompressImage = (file: File, maxWidth = 200, maxHeight = 200, quality = 0.8): Promise<string> => {
+  const resizeAndCompressImage = (file: File, maxDim = 240, maxBytes = 45000): Promise<string> => {
     return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = (readerEvent) => {
-        const img = new Image();
-        img.onload = () => {
-          let width = img.width;
-          let height = img.height;
+      const objectUrl = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          let width = img.naturalWidth || img.width;
+          let height = img.naturalHeight || img.height;
           if (width > height) {
-            if (width > maxWidth) {
-              height = Math.round((height * maxWidth) / width);
-              width = maxWidth;
+            if (width > maxDim) {
+              height = Math.max(1, Math.round((height * maxDim) / width));
+              width = maxDim;
             }
           } else {
-            if (height > maxHeight) {
-              width = Math.round((width * maxHeight) / height);
-              height = maxHeight;
+            if (height > maxDim) {
+              width = Math.max(1, Math.round((width * maxDim) / height));
+              height = maxDim;
             }
           }
           const canvas = document.createElement('canvas');
@@ -125,33 +161,143 @@ export function Settings() {
           canvas.height = height;
           const ctx = canvas.getContext('2d');
           if (!ctx) {
-            resolve(readerEvent.target?.result as string || '');
+            URL.revokeObjectURL(objectUrl);
+            reject(new Error('Canvas context unavailable'));
             return;
           }
+
+          // Preserve transparency when possible, or fill subtle dark slate background for JPEG fallback
+          const isPngOrWebp = file.type === 'image/png' || file.type === 'image/webp' || file.type === 'image/svg+xml';
+          ctx.clearRect(0, 0, width, height);
           ctx.drawImage(img, 0, 0, width, height);
-          resolve(canvas.toDataURL('image/jpeg', quality));
-        };
-        img.onerror = () => reject(new Error('Failed to load image'));
-        img.src = readerEvent.target?.result as string;
+
+          let quality = 0.85;
+          let mimeType = isPngOrWebp ? 'image/webp' : 'image/jpeg';
+          let dataUrl = canvas.toDataURL(mimeType, quality);
+
+          // Fallback to JPEG if WebP encoding isn't supported
+          if (mimeType === 'image/webp' && !dataUrl.startsWith('data:image/webp')) {
+            mimeType = 'image/jpeg';
+            ctx.fillStyle = '#0f172a';
+            ctx.fillRect(0, 0, width, height);
+            ctx.drawImage(img, 0, 0, width, height);
+            dataUrl = canvas.toDataURL(mimeType, quality);
+          }
+
+          // Iteratively lower quality or scale down if still larger than maxBytes target
+          while (dataUrl.length > maxBytes && quality > 0.35) {
+            quality -= 0.12;
+            dataUrl = canvas.toDataURL(mimeType, quality);
+          }
+
+          if (dataUrl.length > maxBytes) {
+            const scale = 0.7;
+            canvas.width = Math.max(64, Math.round(width * scale));
+            canvas.height = Math.max(64, Math.round(height * scale));
+            const scaledCtx = canvas.getContext('2d');
+            if (scaledCtx) {
+              if (mimeType === 'image/jpeg') {
+                scaledCtx.fillStyle = '#0f172a';
+                scaledCtx.fillRect(0, 0, canvas.width, canvas.height);
+              }
+              scaledCtx.drawImage(img, 0, 0, canvas.width, canvas.height);
+              dataUrl = canvas.toDataURL(mimeType, 0.72);
+            }
+          }
+
+          URL.revokeObjectURL(objectUrl);
+          resolve(dataUrl);
+        } catch (err) {
+          URL.revokeObjectURL(objectUrl);
+          reject(err);
+        }
       };
-      reader.onerror = () => reject(new Error('Failed to read file'));
-      reader.readAsDataURL(file);
+      img.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        reject(new Error('Unsupported or corrupted image file'));
+      };
+      img.src = objectUrl;
     });
   };
 
+  const persistPersonalRecord = async (nextData: typeof personalForm) => {
+    const targetSyncId = personalSettings?.syncId || `personal-${user?.id || 'local'}`;
+    const recordPayload = {
+      ...nextData,
+      userId: user?.id || 'local-admin',
+      syncId: targetSyncId,
+      updatedAt: new Date().toISOString()
+    };
+    if (personalSettings?.id) {
+      await db.settings_personal.update(personalSettings.id, recordPayload);
+    } else {
+      await db.settings_personal.put(recordPayload);
+    }
+    updateActiveUserProfile({
+      fullName: nextData.name || user?.fullName,
+      profileImage: nextData.profileImage,
+      phone: nextData.phone,
+      email: nextData.email,
+      position: nextData.position
+    });
+    if (!isLocalSandbox) {
+      await syncNow();
+    }
+  };
+
+  const persistChurchRecord = async (nextData: typeof churchForm) => {
+    const targetSyncId = churchSettings?.syncId || 'primary-church-profile';
+    const recordPayload = {
+      ...nextData,
+      syncId: targetSyncId,
+      updatedAt: new Date().toISOString()
+    };
+    if (churchSettings?.id) {
+      await db.settings_church.update(churchSettings.id, recordPayload);
+    } else {
+      await db.settings_church.put(recordPayload);
+    }
+    updateActiveTenantProfile({
+      name: nextData.name,
+      branch: nextData.branch,
+      district: nextData.district,
+      province: nextData.province,
+      phone: nextData.phone,
+      address: nextData.address,
+      email: nextData.email,
+      venue: nextData.venue,
+      logo: nextData.logo
+    });
+    if (!isLocalSandbox) {
+      await syncNow();
+    }
+  };
+
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>, type: 'church' | 'personal') => {
-    const file = e.target.files?.[0];
+    const inputEl = e.target;
+    const file = inputEl.files?.[0];
+    inputEl.value = '';
     if (!file) return;
+
+    setUploadingType(type);
     try {
-      const compressedBase64 = await resizeAndCompressImage(file, 200, 200, 0.8);
+      const compressedBase64 = await resizeAndCompressImage(file, type === 'church' ? 256 : 220, 45000);
       if (type === 'church') {
-        setChurchForm(prev => ({ ...prev, logo: compressedBase64 }));
+        const updatedChurch = { ...churchForm, logo: compressedBase64 };
+        setChurchForm(updatedChurch);
+        await persistChurchRecord(updatedChurch);
+        showNotice('success', 'Church emblem compressed & synced across the workspace!');
       } else {
-        setPersonalForm(prev => ({ ...prev, profileImage: compressedBase64 }));
+        const updatedPersonal = { ...personalForm, profileImage: compressedBase64 };
+        setPersonalForm(updatedPersonal);
+        await persistPersonalRecord(updatedPersonal);
+        showNotice('success', 'Profile image compressed, saved & synced to cloud workspace!');
       }
     } catch (err) {
       console.error(err);
-      showNotice('error', 'Failed to process image upload.');
+      showNotice('error', 'Failed to upload or compress image. Please try another JPG, PNG, or WebP file.');
+    } finally {
+      setUploadingType(null);
     }
   };
 
@@ -159,15 +305,8 @@ export function Settings() {
     e.preventDefault();
     if (!permissions.canManageChurchProfile) return;
     try {
-      if (churchSettings?.id) {
-        await db.settings_church.update(churchSettings.id, churchForm);
-      } else {
-        await db.settings_church.put({
-          syncId: 'primary-church-profile',
-          ...churchForm
-        });
-      }
-      showNotice('success', 'Church settings saved and queued for D1 cloud sync.');
+      await persistChurchRecord(churchForm);
+      showNotice('success', 'Church profile settings saved & synced to Cloudflare D1.');
     } catch (error) {
       console.error(error);
       showNotice('error', 'Failed to save church settings.');
@@ -177,12 +316,8 @@ export function Settings() {
   const handleSavePersonal = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      if (personalSettings?.id) {
-        await db.settings_personal.update(personalSettings.id, personalForm);
-      } else {
-        await db.settings_personal.put(personalForm);
-      }
-      showNotice('success', 'Personal profile saved locally.');
+      await persistPersonalRecord(personalForm);
+      showNotice('success', 'Personal document signature saved & synced across your church workspace.');
     } catch (error) {
       console.error(error);
       showNotice('error', 'Failed to save personal settings.');
@@ -468,8 +603,10 @@ export function Settings() {
                   <div>
                     <label className="block text-[10px] md:text-xs font-bold text-slate-400 uppercase tracking-wider mb-1.5 md:mb-2">Church Brand Emblem Logo</label>
                     <label className="flex items-center px-3 py-2 bg-midnight-950 border border-midnight-700 rounded cursor-pointer hover:bg-midnight-800 transition">
-                      <span className="text-xs md:text-sm text-slate-300">Choose Emblem File</span>
-                      <input type="file" accept="image/*" className="sr-only" onChange={(e) => handleImageUpload(e, 'church')} />
+                      <span className="text-xs md:text-sm text-slate-300">
+                        {uploadingType === 'church' ? 'Compressing & Syncing...' : 'Choose Emblem File'}
+                      </span>
+                      <input type="file" accept="image/*" className="sr-only" onChange={(e) => void handleImageUpload(e, 'church')} />
                     </label>
                   </div>
                 )}
@@ -534,8 +671,10 @@ export function Settings() {
                 <div>
                   <label className="block text-[10px] md:text-xs font-bold text-slate-400 uppercase tracking-wider mb-1.5 md:mb-2">Profile Image</label>
                   <label className="flex items-center px-3 py-2 bg-midnight-950 border border-midnight-700 rounded cursor-pointer hover:bg-midnight-800 transition">
-                    <span className="text-xs md:text-sm text-slate-300">Choose Profile File</span>
-                    <input type="file" accept="image/*" className="sr-only" onChange={(e) => handleImageUpload(e, 'personal')} />
+                    <span className="text-xs md:text-sm text-slate-300">
+                      {uploadingType === 'personal' ? 'Compressing & Syncing...' : 'Choose Profile File'}
+                    </span>
+                    <input type="file" accept="image/*" className="sr-only" onChange={(e) => void handleImageUpload(e, 'personal')} />
                   </label>
                 </div>
               </div>
@@ -587,7 +726,7 @@ export function Settings() {
                   <p className="text-slate-400 leading-relaxed">
                     {isLocalSandbox
                       ? "You are currently in Local Offline Sandbox mode. Create or sign into a Church Workspace to enable multi-user RBAC accounts and Cloudflare D1 cloud sync."
-                      : "Your 4-digit workspace credential PIN automatically secures the terminal after 2 minutes of inactivity or when switching windows. Church Admins can reset PINs or adjust roles in the User Accounts panel above."}
+                      : "Your workspace session stays active continuously while using the app, and only requires your 4-digit PIN to resume if closed or inactive for more than 60 minutes. Church Admins can reset PINs or adjust roles in the User Accounts panel above."}
                   </p>
                   <div className="flex flex-wrap gap-1.5 pt-2">
                     <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${permissions.canWriteMembers ? 'bg-emerald-950/50 border-emerald-500/20 text-emerald-400' : 'bg-midnight-900 border-midnight-800 text-slate-500'}`}>

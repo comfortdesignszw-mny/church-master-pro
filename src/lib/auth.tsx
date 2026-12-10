@@ -16,6 +16,10 @@ export interface WorkspaceUser {
   fullName: string;
   username: string;
   role: UserRole;
+  profileImage?: string;
+  phone?: string;
+  email?: string;
+  position?: string;
   isActive: boolean;
   createdAt: string;
 }
@@ -160,10 +164,14 @@ function saveStoredSession(user: WorkspaceUser, tenant: WorkspaceTenant) {
   try {
     const lightTenant: WorkspaceTenant = {
       ...tenant,
-      logo: tenant.logo && tenant.logo.length < 30000 ? tenant.logo : ''
+      logo: tenant.logo && tenant.logo.length < 140000 ? tenant.logo : ''
+    };
+    const lightUser: WorkspaceUser = {
+      ...user,
+      profileImage: user.profileImage && user.profileImage.length < 140000 ? user.profileImage : ''
     };
     const session: StoredSession = {
-      user,
+      user: lightUser,
       tenant: lightTenant,
       lastActiveAt: Date.now()
     };
@@ -254,6 +262,7 @@ interface AuthContextValue {
   isOfflineSession: boolean;
   isLocalSandbox: boolean;
   isSessionExpired: boolean;
+  expiredSessionMeta: { tenantId: string; username: string; fullName: string } | null;
   knownWorkspaces: KnownWorkspaceMeta[];
   syncState: SyncStatusState;
   getAuthToken: () => string | null;
@@ -278,6 +287,8 @@ interface AuthContextValue {
   enterLocalSandbox: () => void;
   logout: () => void;
   verifyActivePin: (pin: string) => Promise<boolean>;
+  updateActiveUserProfile: (partial: Partial<WorkspaceUser>) => void;
+  updateActiveTenantProfile: (partial: Partial<WorkspaceTenant>) => void;
   syncNow: () => Promise<void>;
 }
 
@@ -756,6 +767,30 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return false;
   }, []);
 
+  const updateActiveUserProfile = useCallback((partial: Partial<WorkspaceUser>) => {
+    setUser(prev => {
+      if (!prev) return prev;
+      const next = { ...prev, ...partial };
+      userRef.current = next;
+      if (tenantRef.current) {
+        saveStoredSession(next, tenantRef.current);
+      }
+      return next;
+    });
+  }, []);
+
+  const updateActiveTenantProfile = useCallback((partial: Partial<WorkspaceTenant>) => {
+    setTenant(prev => {
+      if (!prev) return prev;
+      const next = { ...prev, ...partial };
+      tenantRef.current = next;
+      if (userRef.current) {
+        saveStoredSession(userRef.current, next);
+      }
+      return next;
+    });
+  }, []);
+
   const permissions = getRolePermissions(user?.role || 'standard');
 
   return (
@@ -768,6 +803,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         isOfflineSession,
         isLocalSandbox,
         isSessionExpired,
+        expiredSessionMeta,
         knownWorkspaces,
         syncState,
         getAuthToken,
@@ -777,6 +813,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         enterLocalSandbox,
         logout,
         verifyActivePin,
+        updateActiveUserProfile,
+        updateActiveTenantProfile,
         syncNow
       }}
     >

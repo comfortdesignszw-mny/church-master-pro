@@ -5,6 +5,7 @@ export type SyncTableName =
   | 'events'
   | 'transactions'
   | 'settings_church'
+  | 'settings_personal'
   | 'bible_interactions'
   | 'study_notes'
   | 'study_topics'
@@ -70,6 +71,9 @@ export interface SettingsChurch {
 
 export interface SettingsPersonal {
   id?: number;
+  syncId?: string;
+  updatedAt?: string;
+  userId?: string;
   name: string;
   profileImage: string; // base64
   phone: string;
@@ -293,11 +297,27 @@ export class ChurchMasterDatabase extends Dexie {
       sync_meta: 'key'
     });
 
+    this.version(5).stores({
+      members: '++id, syncId, fullName, position, gender, group, phone, email',
+      events: '++id, syncId, name, venue, date, time, expectedContribution',
+      transactions: '++id, syncId, type, category, amount, eventId, memberId, date, notes',
+      settings_church: '++id, syncId, name, branch, district, province, phone, address, email, venue',
+      settings_personal: '++id, syncId, userId, name, phone, email, position',
+      bible_versions: '++id, syncId, versionId, versionAbbreviation',
+      bible_interactions: '++id, syncId, version, book, chapter, verse, type',
+      study_notes: '++id, syncId, title, updatedAt',
+      study_topics: '++id, syncId, title, category, createdAt',
+      reading_progress: '++id, syncId, groupName, topicId, lastUpdated',
+      sync_outbox: '++id, [table+syncId], table, updatedAt',
+      sync_meta: 'key'
+    });
+
     const syncedTables: SyncTableName[] = [
       'members',
       'events',
       'transactions',
       'settings_church',
+      'settings_personal',
       'bible_interactions',
       'study_notes',
       'study_topics',

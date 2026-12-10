@@ -4,11 +4,13 @@ import { db, type ChurchEvent } from "@/db";
 import { Calendar as CalendarIcon, Clock, MapPin, Plus, Bell, BellRing, Edit2, Trash2, Share2, ChevronLeft, ChevronRight, Info, Check, X, Lock } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
+import { dispatchPushNotification } from "@/lib/notifications";
 
 export function Events() {
-  const { permissions } = useAuth();
-  const [searchParams, setSearchParams] = useSearchParams();
+  const { permissions, tenant } = useAuth();
+  const [searchParams, _setSearchParams] = useSearchParams();
   const highlightEventId = searchParams.get('eventId');
+  const [eventNotice, setEventNotice] = useState<string | null>(null);
 
   const events = useLiveQuery(() => db.events.toArray()) || [];
   const transactions = useLiveQuery(() => db.transactions.toArray()) || [];
@@ -160,22 +162,21 @@ export function Events() {
     try {
       const newState = !event.reminderSet;
       await db.events.update(event.id, { reminderSet: newState });
-      
+
       if (newState) {
-        if ('Notification' in window) {
-          if (Notification.permission === 'granted') {
-             new Notification('Reminder Set', { body: `You will be reminded about ${event.name} on ${event.date}`});
-          } else if (Notification.permission !== 'denied') {
-             const permission = await Notification.requestPermission();
-             if (permission === 'granted') {
-                new Notification('Reminder Set', { body: `You will be reminded about ${event.name} on ${event.date}`});
-             }
-          } else {
-             alert(`Reminder saved locally for ${event.name}!`);
-          }
-        } else {
-          alert(`Reminder saved locally for ${event.name}!`);
-        }
+        await dispatchPushNotification({
+          tenantId: tenant?.id,
+          title: 'Event Reminder Scheduled',
+          body: `Push alerts armed for ${event.name} on ${event.date}.`,
+          category: 'event',
+          route: `/events?eventId=${event.id}`,
+          tag: `event-armed-${event.id}-${Date.now()}`
+        });
+        setEventNotice(`Push reminder enabled for ${event.name} (${event.date}).`);
+        setTimeout(() => setEventNotice(null), 4000);
+      } else {
+        setEventNotice(`Reminder paused for ${event.name}.`);
+        setTimeout(() => setEventNotice(null), 3000);
       }
     } catch (err) {
       console.error('Failed to toggle reminder', err);
@@ -188,7 +189,8 @@ export function Events() {
     try {
       const finalEventName = nameOption === "Other" ? customName.trim() : nameOption;
       if (!finalEventName) {
-        alert("Please provide or select a valid event name.");
+        setEventNotice('Please provide or select a valid event name.');
+        setTimeout(() => setEventNotice(null), 3500);
         return;
       }
       if (eventsFormMode === 'edit' && editingEventId) {
@@ -212,7 +214,8 @@ export function Events() {
       setEditingEventId(null);
     } catch (error) {
       console.error(error);
-      alert('Failed to save event');
+      setEventNotice('Failed to save event.');
+      setTimeout(() => setEventNotice(null), 3500);
     }
   };
 
@@ -265,7 +268,8 @@ Please join us!`;
       }
     } else {
       await navigator.clipboard.writeText(text);
-      alert('Event details copied to clipboard!');
+      setEventNotice('Event details copied to clipboard!');
+      setTimeout(() => setEventNotice(null), 3000);
     }
   };
 
@@ -316,6 +320,13 @@ Please join us!`;
           </div>
         )}
       </div>
+
+      {eventNotice && (
+        <div className="bg-emerald-950/35 border border-emerald-500/30 text-emerald-300 px-4 py-3 rounded-xl text-xs font-bold flex items-center gap-2">
+          <BellRing className="w-4 h-4 text-gold-400 shrink-0" />
+          <span>{eventNotice}</span>
+        </div>
+      )}
 
       {showAddForm && permissions.canWriteEvents && (
         <div className="bg-midnight-900 border border-midnight-800 rounded-xl p-4 md:p-6 animate-in fade-in slide-in-from-top-4 neon-glow">

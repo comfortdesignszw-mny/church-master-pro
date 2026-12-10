@@ -118,7 +118,7 @@ function createCloudflareD1HttpAdapter(accountId: string, apiToken: string, data
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
-  app.use(express.raw({ type: '*/*', limit: '10mb' }));
+  app.use(express.raw({ type: '*/*', limit: '50mb' }));
 
   const cfAccountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
   const cfApiToken = process.env.CLOUDFLARE_API_TOKEN?.trim();

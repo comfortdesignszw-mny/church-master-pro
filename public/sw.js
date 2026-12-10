@@ -152,3 +152,48 @@ self.addEventListener("fetch", (event) => {
     })
   );
 });
+
+// Push notification display & click routing
+self.addEventListener("push", (event) => {
+  let data = { title: "Church Master Pro", body: "You have a new church notification.", route: "/" };
+  try {
+    if (event.data) {
+      const parsed = event.data.json();
+      data = { ...data, ...parsed };
+    }
+  } catch {
+    if (event.data) {
+      data.body = event.data.text();
+    }
+  }
+
+  event.waitUntil(
+    self.registration.showNotification(data.title, {
+      body: data.body,
+      icon: "/pwa-192x192.png",
+      badge: "/favicon-32x32.png",
+      vibrate: [200, 100, 200],
+      data: { route: data.route || "/" }
+    })
+  );
+});
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const targetRoute = (event.notification.data && event.notification.data.route) || "/";
+
+  event.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clientList) => {
+      for (const client of clientList) {
+        if ("focus" in client) {
+          client.focus();
+          client.postMessage({ type: "NOTIFICATION_NAVIGATE", route: targetRoute });
+          return;
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetRoute);
+      }
+    })
+  );
+});
