@@ -1,14 +1,49 @@
 import React, { useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db, type ChurchEvent } from "@/db";
-import { Calendar as CalendarIcon, Clock, MapPin, Plus, Bell, BellRing, Edit2, Trash2, Share2, ChevronLeft, ChevronRight, Info, Check, X, Lock } from "lucide-react";
+import { Calendar as CalendarIcon, Clock, MapPin, Plus, Bell, BellRing, Edit2, Trash2, Share2, ChevronLeft, ChevronRight, Info, Check, X, Lock, RotateCcw } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
 import { dispatchPushNotification } from "@/lib/notifications";
 
+const parseLocalDate = (dateStr?: string): Date | null => {
+  if (!dateStr) return null;
+  const parts = dateStr.split('-').map(Number);
+  if (parts.length !== 3 || parts.some(isNaN)) return null;
+  return new Date(parts[0], parts[1] - 1, parts[2], 0, 0, 0, 0);
+};
+
+const formatYmd = (d: Date): string => {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+};
+
+const shiftDateOneYearForward = (dateStr: string | undefined, minFutureYearTarget?: Date): string => {
+  const base = parseLocalDate(dateStr) || new Date();
+  const targetDay = base.getDate();
+  const targetMonth = base.getMonth();
+  let nextYear = base.getFullYear() + 1;
+
+  const buildClamped = (year: number) => {
+    const maxDay = new Date(year, targetMonth + 1, 0).getDate();
+    return new Date(year, targetMonth, Math.min(targetDay, maxDay), 0, 0, 0, 0);
+  };
+
+  let shifted = buildClamped(nextYear);
+  if (minFutureYearTarget) {
+    while (shifted < minFutureYearTarget) {
+      nextYear += 1;
+      shifted = buildClamped(nextYear);
+    }
+  }
+  return formatYmd(shifted);
+};
+
 export function Events() {
   const { permissions, tenant } = useAuth();
-  const [searchParams, _setSearchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const highlightEventId = searchParams.get('eventId');
   const [eventNotice, setEventNotice] = useState<string | null>(null);
 
@@ -26,15 +61,45 @@ export function Events() {
     endDate: "",
     time: "",
     expectedContribution: 0,
-    category: "Service"
+    category: "Service",
+    reminderSet: true
   });
 
   const [eventsFormMode, setEventsFormMode] = useState<'add' | 'edit'>('add');
+  const [isRecycling, setIsRecycling] = useState(false);
   const [editingEventId, setEditingEventId] = useState<number | null>(null);
 
   // Calendar and RSVP States
   const [calendarDate, setCalendarDate] = useState<Date>(new Date());
   const [selectedCalendarEventId, setSelectedCalendarEventId] = useState<number | null>(null);
+
+  // Open creation form when navigated from Dashboard "+ Add Event" shortcut
+  React.useEffect(() => {
+    if (searchParams.get('add') === 'true') {
+      if (permissions.canWriteEvents) {
+        setEventsFormMode('add');
+        setIsRecycling(false);
+        setEditingEventId(null);
+        setForm({
+          name: "International Lord's Super",
+          venue: "",
+          date: "",
+          endDate: "",
+          time: "",
+          expectedContribution: 0,
+          category: "Service",
+          reminderSet: true
+        });
+        setNameOption("International Lord's Super");
+        setCustomName("");
+        setShowAddForm(true);
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+      const next = new URLSearchParams(searchParams);
+      next.delete('add');
+      setSearchParams(next, { replace: true });
+    }
+  }, [searchParams, setSearchParams, permissions.canWriteEvents]);
 
   // Day Cell click listener to open addition form pre-selected with clicked date
   const handleCellClick = (dateStr: string) => {
@@ -46,11 +111,14 @@ export function Events() {
       endDate: "",
       time: "",
       expectedContribution: 0,
-      category: "Service"
+      category: "Service",
+      reminderSet: true
     });
     setNameOption("International Lord's Super");
     setCustomName("");
     setEventsFormMode('add');
+    setIsRecycling(false);
+    setEditingEventId(null);
     setShowAddForm(true);
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
@@ -125,17 +193,15 @@ export function Events() {
   }, [currentYear, currentMonth]);
 
   const getEventsForDate = (dateStr: string) => {
+    const current = parseLocalDate(dateStr);
     return events.filter(e => {
       if (!e.date) return false;
-      if (e.endDate) {
-        // Range check
-        const start = new Date(e.date);
-        const end = new Date(e.endDate);
-        const current = new Date(dateStr);
-        start.setHours(0,0,0,0);
-        end.setHours(0,0,0,0);
-        current.setHours(0,0,0,0);
-        return current >= start && current <= end;
+      if (e.endDate && current) {
+        const start = parseLocalDate(e.date);
+        const end = parseLocalDate(e.endDate);
+        if (start && end) {
+          return current >= start && current <= end;
+        }
       }
       return e.date === dateStr;
     });
@@ -160,22 +226,23 @@ export function Events() {
   const toggleReminder = async (event: ChurchEvent & { reminderSet?: boolean }) => {
     if (!permissions.canWriteEvents || !event.id) return;
     try {
-      const newState = !event.reminderSet;
+      const currentlyEnabled = event.reminderSet !== false;
+      const newState = !currentlyEnabled;
       await db.events.update(event.id, { reminderSet: newState });
 
       if (newState) {
         await dispatchPushNotification({
           tenantId: tenant?.id,
-          title: 'Event Reminder Scheduled',
-          body: `Push alerts armed for ${event.name} on ${event.date}.`,
+          title: 'Event Push Alerts Active',
+          body: `Auto alerts armed for ${event.name} (24h prior & on ${event.date}).`,
           category: 'event',
           route: `/events?eventId=${event.id}`,
-          tag: `event-armed-${event.id}-${Date.now()}`
+          tag: `event-armed-${event.id}-${event.date}-${Date.now()}`
         });
-        setEventNotice(`Push reminder enabled for ${event.name} (${event.date}).`);
+        setEventNotice(`Push reminders active for ${event.name} (${event.date}) — notifies 24h before & on event day.`);
         setTimeout(() => setEventNotice(null), 4000);
       } else {
-        setEventNotice(`Reminder paused for ${event.name}.`);
+        setEventNotice(`Push notifications muted for ${event.name}.`);
         setTimeout(() => setEventNotice(null), 3000);
       }
     } catch (err) {
@@ -197,20 +264,30 @@ export function Events() {
         await db.events.update(editingEventId, {
           ...form,
           name: finalEventName,
-          expectedContribution: Number(form.expectedContribution)
+          expectedContribution: Number(form.expectedContribution),
+          reminderSet: form.reminderSet !== false
         });
+        setEventNotice(
+          isRecycling
+            ? `${finalEventName} recycled for ${form.date}, reactivated on the Dashboard carousel, with 24h & start-date alerts armed.`
+            : `${finalEventName} updated on the calendar & Dashboard carousel.`
+        );
       } else {
         await db.events.add({
           ...form,
           name: finalEventName,
-          expectedContribution: Number(form.expectedContribution)
+          expectedContribution: Number(form.expectedContribution),
+          reminderSet: form.reminderSet !== false
         });
+        setEventNotice(`${finalEventName} scheduled! Auto push alerts will fire 24h before and on ${form.date}.`);
       }
-      setForm({ name: "International Lord's Super", venue: "", date: "", endDate: "", time: "", expectedContribution: 0, category: "Service" });
+      setTimeout(() => setEventNotice(null), 5000);
+      setForm({ name: "International Lord's Super", venue: "", date: "", endDate: "", time: "", expectedContribution: 0, category: "Service", reminderSet: true });
       setNameOption("International Lord's Super");
       setCustomName("");
       setShowAddForm(false);
       setEventsFormMode('add');
+      setIsRecycling(false);
       setEditingEventId(null);
     } catch (error) {
       console.error(error);
@@ -235,10 +312,55 @@ export function Events() {
       endDate: event.endDate || "",
       time: event.time || "",
       expectedContribution: event.expectedContribution || 0,
-      category: event.category || "Service"
+      category: event.category || "Service",
+      reminderSet: event.reminderSet !== false
     });
     setEditingEventId(event.id || null);
     setEventsFormMode('edit');
+    setIsRecycling(false);
+    setShowAddForm(true);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const handleRecycleEvent = (event: ChurchEvent) => {
+    if (!permissions.canWriteEvents) return;
+    if (eventPresets.includes(event.name)) {
+      setNameOption(event.name);
+      setCustomName("");
+    } else {
+      setNameOption("Other");
+      setCustomName(event.name);
+    }
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const nextStartDate = shiftDateOneYearForward(event.date, today);
+    let nextEndDate = "";
+    if (event.endDate && event.date) {
+      const oldStart = parseLocalDate(event.date);
+      const oldEnd = parseLocalDate(event.endDate);
+      const newStart = parseLocalDate(nextStartDate);
+      if (oldStart && oldEnd && newStart) {
+        const spanDays = Math.max(0, Math.round((oldEnd.getTime() - oldStart.getTime()) / 86400000));
+        const shiftedEnd = new Date(newStart.getFullYear(), newStart.getMonth(), newStart.getDate() + spanDays);
+        nextEndDate = formatYmd(shiftedEnd);
+      } else {
+        nextEndDate = shiftDateOneYearForward(event.endDate, today);
+      }
+    }
+
+    setForm({
+      name: event.name,
+      venue: event.venue || "",
+      date: nextStartDate,
+      endDate: nextEndDate,
+      time: event.time || "",
+      expectedContribution: event.expectedContribution || 0,
+      category: event.category || "Service",
+      reminderSet: true
+    });
+    setEditingEventId(event.id || null);
+    setEventsFormMode('edit');
+    setIsRecycling(true);
     setShowAddForm(true);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -274,15 +396,12 @@ Please join us!`;
   };
 
   const getEventStatus = (date: string, endDate?: string) => {
-    if (!date) return { status: 'Passed', color: 'bg-red-500', text: 'text-red-500' };
+    const start = parseLocalDate(date);
+    if (!start) return { status: 'Passed', color: 'bg-red-500', text: 'text-red-500' };
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
-    const start = new Date(date);
-    start.setHours(0,0,0,0);
-
-    const end = endDate ? new Date(endDate) : new Date(date);
-    end.setHours(0,0,0,0);
+    const end = parseLocalDate(endDate) || start;
 
     if (today < start) return { status: 'Oncoming', color: 'bg-yellow-500', text: 'text-yellow-500' };
     if (today >= start && today <= end) return { status: 'Happening', color: 'bg-emerald-500', text: 'text-emerald-500' };
@@ -301,14 +420,16 @@ Please join us!`;
               </span>
             )}
           </div>
-          <p className="mt-1 text-xs md:text-sm text-slate-400">Plan upcoming church gatherings and targets.</p>
+          <p className="mt-1 text-xs md:text-sm text-slate-400">Plan, recycle annually, and activate upcoming church gatherings with automatic 24h &amp; day-of push reminders.</p>
         </div>
         {permissions.canWriteEvents && (
           <div>
             <button
               onClick={() => {
                 setEventsFormMode('add');
-                setForm({ name: "International Lord's Super", venue: "", date: "", endDate: "", time: "", expectedContribution: 0, category: "Service" });
+                setIsRecycling(false);
+                setEditingEventId(null);
+                setForm({ name: "International Lord's Super", venue: "", date: "", endDate: "", time: "", expectedContribution: 0, category: "Service", reminderSet: true });
                 setNameOption("International Lord's Super");
                 setShowAddForm(!showAddForm);
               }}
@@ -330,7 +451,16 @@ Please join us!`;
 
       {showAddForm && permissions.canWriteEvents && (
         <div className="bg-midnight-900 border border-midnight-800 rounded-xl p-4 md:p-6 animate-in fade-in slide-in-from-top-4 neon-glow">
-          <h3 className="text-base md:text-lg font-bold text-slate-200 mb-4 md:mb-6">{eventsFormMode === 'edit' ? 'Edit Event Details' : 'New Event Details'}</h3>
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-4 md:mb-6">
+            <h3 className="text-base md:text-lg font-bold text-slate-200">
+              {isRecycling ? 'Recycle Annual Event & Reactivate' : eventsFormMode === 'edit' ? 'Edit Event Details' : 'New Event Details'}
+            </h3>
+            {isRecycling && (
+              <span className="text-[10px] font-bold uppercase tracking-wider px-2.5 py-1 rounded bg-gold-500/15 border border-gold-500/30 text-gold-400 inline-flex items-center gap-1.5">
+                <RotateCcw className="w-3 h-3" /> Update dates, time &amp; venue to repost to Dashboard carousel
+              </span>
+            )}
+          </div>
           <form onSubmit={handleSubmit} className="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6">
              <div className="md:col-span-2 space-y-3 md:space-y-4">
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -406,8 +536,10 @@ Please join us!`;
              </div>
              
              <div className="md:col-span-2 flex justify-end gap-3 mt-4 pt-4 border-t border-midnight-800">
-                <button type="button" onClick={() => { setShowAddForm(false); setEventsFormMode('add'); }} className="px-4 py-2 text-xs md:text-sm font-semibold text-slate-400 hover:text-slate-100 transition">Cancel</button>
-                <button type="submit" className="bg-gold-500 hover:bg-gold-600 text-midnight-950 font-bold px-4 md:px-5 py-2 rounded-md text-xs md:text-sm transition">{eventsFormMode === 'edit' ? 'Update Event' : 'Save Event'}</button>
+                <button type="button" onClick={() => { setShowAddForm(false); setEventsFormMode('add'); setIsRecycling(false); setEditingEventId(null); }} className="px-4 py-2 text-xs md:text-sm font-semibold text-slate-400 hover:text-slate-100 transition">Cancel</button>
+                <button type="submit" className="bg-gold-500 hover:bg-gold-600 text-midnight-950 font-bold px-4 md:px-5 py-2 rounded-md text-xs md:text-sm transition">
+                  {isRecycling ? 'Reactivate & Post Event' : eventsFormMode === 'edit' ? 'Update Event' : 'Save Event'}
+                </button>
              </div>
           </form>
         </div>
@@ -424,11 +556,13 @@ Please join us!`;
         )}
         
         {events.map((event) => {
-          const formattedDate = event.date ? new Date(event.date).toLocaleDateString('en-US', {
+          const parsedStart = parseLocalDate(event.date);
+          const formattedDate = parsedStart ? parsedStart.toLocaleDateString('en-US', {
             weekday: 'short', month: 'short', day: 'numeric', year: 'numeric'
           }) : 'TBD';
 
-          const formattedEndDate = event.endDate ? new Date(event.endDate).toLocaleDateString('en-US', {
+          const parsedEnd = parseLocalDate(event.endDate);
+          const formattedEndDate = parsedEnd ? parsedEnd.toLocaleDateString('en-US', {
             weekday: 'short', month: 'short', day: 'numeric', year: 'numeric'
           }) : '';
 
@@ -438,9 +572,12 @@ Please join us!`;
 
           const target = event.expectedContribution || 0;
           const statusInfo = getEventStatus(event.date || "", event.endDate);
+          const activeEventYear = event.date ? event.date.slice(0, 4) : null;
           
           const collected = transactions
-            .filter(t => t.type === 'income' && (t.category === `${event.name} Contribution` || t.eventId === event.id))
+            .filter(t => t.type === 'income'
+              && (t.category === `${event.name} Contribution` || t.eventId === event.id)
+              && (!activeEventYear || (t.date && t.date.startsWith(activeEventYear))))
             .reduce((sum, t) => sum + t.amount, 0);
           
           const remaining = Math.max(0, target - collected);
@@ -448,6 +585,7 @@ Please join us!`;
           const percentRemaining = target > 0 ? (remaining / target) * 100 : 0;
 
           const isHighlighted = highlightEventId === String(event.id);
+          const alertsEnabled = event.reminderSet !== false;
 
           return (
             <div 
@@ -463,7 +601,7 @@ Please join us!`;
                      <span className={`text-[10px] font-bold uppercase tracking-wider ${statusInfo.text}`}>{statusInfo.status}</span>
                   </div>
                 </div>
-                <div className="flex items-center gap-1">
+                <div className="flex items-center gap-1 flex-wrap justify-end">
                   <button
                     onClick={() => handleShareEvent(event)}
                     className="p-2 rounded-full bg-midnight-800 border-midnight-700 text-blue-400 hover:bg-blue-500/20 hover:text-blue-300 transition-colors"
@@ -474,6 +612,13 @@ Please join us!`;
                   {permissions.canWriteEvents && (
                     <>
                       <button
+                        onClick={() => handleRecycleEvent(event)}
+                        className="p-2 rounded-full bg-gold-500/10 border border-gold-500/30 text-gold-400 hover:bg-gold-500/25 hover:text-gold-300 transition-colors"
+                        title="Recycle / Reuse Annually (+1 Year & Reactivate)"
+                      >
+                        <RotateCcw className="w-4 h-4" />
+                      </button>
+                      <button
                         onClick={() => handleEditEvent(event)}
                         className="p-2 rounded-full bg-midnight-800 border-midnight-700 text-slate-400 hover:bg-midnight-700 hover:text-white transition-colors"
                         title="Edit Event"
@@ -483,13 +628,13 @@ Please join us!`;
                       <button
                         onClick={() => toggleReminder(event as any)}
                         className={`p-2 rounded-full border transition-colors shrink-0 ${
-                          (event as any).reminderSet
+                          alertsEnabled
                             ? 'bg-blue-500/10 border-blue-500/30 text-blue-400 hover:bg-blue-500/20'
                             : 'bg-midnight-800 border-midnight-700 text-slate-500 hover:text-slate-300 hover:bg-midnight-700'
                         }`}
-                        title={(event as any).reminderSet ? 'Reminder Set' : 'Set Reminder'}
+                        title={alertsEnabled ? 'Auto Push Alerts Active (24h & Start Date) — Click to Mute' : 'Push Alerts Muted — Click to Enable'}
                       >
-                        {(event as any).reminderSet ? <BellRing className="w-4 h-4 animate-pulse" /> : <Bell className="w-4 h-4" />}
+                        {alertsEnabled ? <BellRing className="w-4 h-4 animate-pulse" /> : <Bell className="w-4 h-4" />}
                       </button>
                       <button
                         onClick={() => handleDeleteEvent(event.id)}
@@ -618,7 +763,7 @@ Please join us!`;
             <div className="grid grid-cols-7 gap-1 md:gap-2">
               {gridCells.map((cell, idx) => {
                 const dayEvents = getEventsForDate(cell.dateStr);
-                const isTodayStr = new Date().toISOString().split('T')[0] === cell.dateStr;
+                const isTodayStr = formatYmd(new Date()) === cell.dateStr;
 
                 return (
                   <div 

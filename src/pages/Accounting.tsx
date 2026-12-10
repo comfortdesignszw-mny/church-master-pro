@@ -1,7 +1,7 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db, type Transaction } from "@/db";
-import { ArrowDownRight, ArrowUpRight, Plus, Wallet, Download, FileSpreadsheet, Lock } from "lucide-react";
+import { ArrowDownRight, ArrowUpRight, Plus, Wallet, Download, FileSpreadsheet, Lock, Users, Calendar, Filter, Building2 } from "lucide-react";
 import { format } from "date-fns";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
@@ -24,26 +24,61 @@ const DEFAULT_EXPENSE_CATEGORIES = [
   "Other Emergencies"
 ];
 
+const MONTHS_LIST = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December"
+];
+
+const parseLocalDateSafe = (dateStr?: string): Date => {
+  if (!dateStr) return new Date();
+  const parts = dateStr.split('-').map(Number);
+  if (parts.length === 3 && !parts.some(isNaN)) {
+    return new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0);
+  }
+  const fallback = new Date(dateStr);
+  return isNaN(fallback.getTime()) ? new Date() : fallback;
+};
+
+const detectImageFormat = (dataUri: string): 'PNG' | 'WEBP' | 'JPEG' => {
+  const lower = dataUri.slice(0, 64).toLowerCase();
+  if (lower.includes('image/png')) return 'PNG';
+  if (lower.includes('image/webp')) return 'WEBP';
+  return 'JPEG';
+};
+
 export function Accounting() {
-  const { permissions } = useAuth();
+  const { permissions, tenant } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
   const transactions = useLiveQuery(() => db.transactions.orderBy('date').reverse().toArray()) || [];
   const events = useLiveQuery(() => db.events.toArray()) || [];
   const members = useLiveQuery(() => db.members.toArray()) || [];
   const churchSettings = useLiveQuery(() => db.settings_church.toCollection().last());
 
-  const incomeCategories = [
+  const branding = useMemo(() => ({
+    name: churchSettings?.name || tenant?.name || "Church Master Pro",
+    branch: churchSettings?.branch || tenant?.branch || "",
+    district: churchSettings?.district || tenant?.district || "",
+    province: churchSettings?.province || tenant?.province || "",
+    venue: churchSettings?.venue || tenant?.venue || "",
+    address: churchSettings?.address || tenant?.address || "",
+    phone: churchSettings?.phone || tenant?.phone || "",
+    email: churchSettings?.email || tenant?.email || "",
+    logo: churchSettings?.logo || tenant?.logo || ""
+  }), [churchSettings, tenant]);
+
+  const incomeCategories = useMemo(() => Array.from(new Set([
     ...DEFAULT_INCOME_CATEGORIES,
     ...events.map(e => `${e.name} Contribution`)
-  ];
+  ])), [events]);
 
-  const expenseCategories = [
+  const expenseCategories = useMemo(() => Array.from(new Set([
     ...DEFAULT_EXPENSE_CATEGORIES,
     ...events.map(e => `${e.name} Outgoing funds`)
-  ];
+  ])), [events]);
 
   const [activeTab, setActiveTab] = useState<'income' | 'expense'>('income');
   const [showAddForm, setShowAddForm] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
   const [form, setForm] = useState<Partial<Transaction>>({
     type: 'income',
     amount: 0,
@@ -55,10 +90,16 @@ export function Accounting() {
   const [memberOption, setMemberOption] = useState<string>("anonymous");
   const [newMemberName, setNewMemberName] = useState<string>("");
 
-  const [viewMode, setViewMode] = useState<'ledger' | 'reports'>('ledger');
+  const [viewMode, setViewMode] = useState<'ledger' | 'reports' | 'per-user'>('ledger');
   const [reportYear, setReportYear] = useState<number>(new Date().getFullYear());
   const [reportInterval, setReportInterval] = useState<'weekly' | 'monthly' | 'quarterly'>('quarterly');
   const [selectedWeeklyDate, setSelectedWeeklyDate] = useState<string>(new Date().toISOString().split('T')[0]);
+
+  // Per-User Contributions Report Filters
+  const [perUserYear, setPerUserYear] = useState<string>('all');
+  const [perUserMonth, setPerUserMonth] = useState<string>('all');
+  const [perUserEvent, setPerUserEvent] = useState<string>('all');
+  const [perUserContributor, setPerUserContributor] = useState<string>('all');
 
   useEffect(() => {
     if (searchParams.get('add') === 'true') {
@@ -84,37 +125,76 @@ export function Accounting() {
     setNewMemberName("");
   };
 
-  const generatePDF = () => {
-    const doc = new jsPDF();
+  const drawPdfBrandingHeader = (doc: jsPDF, reportTitle: string, subtitle?: string): number => {
     let textStartX = 14;
-    
-    if (churchSettings && churchSettings.logo) {
+    if (branding.logo) {
       try {
-        doc.addImage(churchSettings.logo, 'JPEG', 14, 12, 18, 18);
-        textStartX = 36;
+        doc.addImage(branding.logo, detectImageFormat(branding.logo), 14, 10, 20, 20);
+        textStartX = 38;
       } catch (err) {
         console.error("Error inserting logo into PDF:", err);
       }
     }
-    
-    if (churchSettings) {
-      doc.setFontSize(18);
-      doc.text(churchSettings.name.toUpperCase(), textStartX, 20);
-      doc.setFontSize(10);
-      doc.text(`${churchSettings.branch || 'Main Branch'} • ${churchSettings.district || 'District'}`, textStartX, 28);
-    } else {
-      doc.setFontSize(18);
-      doc.text("Financial Ledger", 14, 20);
+
+    doc.setTextColor(15, 23, 42);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(16);
+    doc.text(branding.name.toUpperCase(), textStartX, 17);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(9);
+    doc.setTextColor(71, 85, 105);
+
+    const orgLine = [
+      branding.branch || 'Main Branch',
+      branding.district,
+      branding.province
+    ].filter(Boolean).join(' • ');
+    if (orgLine) {
+      doc.text(orgLine, textStartX, 23);
     }
-    
-    doc.setFontSize(14);
-    doc.text("Treasury Flow Statement", 14, 45);
+
+    const contactLine = [
+      branding.venue || branding.address,
+      branding.phone ? `Tel: ${branding.phone}` : '',
+      branding.email
+    ].filter(Boolean).join(' | ');
+    if (contactLine) {
+      doc.text(contactLine, textStartX, 28, { maxWidth: 196 - textStartX });
+    }
+
+    // Gold/Navy accent divider
+    doc.setDrawColor(217, 119, 6);
+    doc.setLineWidth(0.6);
+    doc.line(14, 34, 196, 34);
+
+    doc.setTextColor(15, 23, 42);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(13);
+    doc.text(reportTitle, 14, 42);
+
+    let nextY = 48;
+    if (subtitle) {
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(9);
+      doc.setTextColor(71, 85, 105);
+      doc.text(subtitle, 14, 48, { maxWidth: 182 });
+      nextY = 55;
+    }
+
+    doc.setTextColor(15, 23, 42);
+    return nextY;
+  };
+
+  const generatePDF = () => {
+    const doc = new jsPDF();
+    const startY = drawPdfBrandingHeader(doc, "Treasury Flow Statement", `Generated ${format(new Date(), 'MMM dd, yyyy')}`);
 
     autoTable(doc, {
-      startY: 50,
+      startY,
       head: [['Date', 'Type', 'Category', 'Contributor', 'Notes', 'Amount']],
       body: transactions.map(t => [
-        format(new Date(t.date), 'yyyy-MM-dd'),
+        format(parseLocalDateSafe(t.date), 'yyyy-MM-dd'),
         t.type,
         t.category,
         t.memberId === -1 ? 'Collective Church Contribution' : (t.memberId ? (members.find(m => m.id === t.memberId)?.fullName || 'Unknown Member') : (t.type === 'income' ? 'Anonymous Guest' : '—')),
@@ -134,7 +214,7 @@ export function Accounting() {
     transactions.forEach(t => {
       const memName = t.memberId === -1 ? 'Collective Church Contribution' : (t.memberId ? (members.find(m => m.id === t.memberId)?.fullName || 'Unknown Member') : (t.type === 'income' ? 'Anonymous Guest' : '—'));
       const row = [
-        `"${format(new Date(t.date), 'yyyy-MM-dd')}"`,
+        `"${format(parseLocalDateSafe(t.date), 'yyyy-MM-dd')}"`,
         `"${t.type}"`,
         `"${t.category}"`,
         `"${memName.replace(/"/g, '""')}"`,
@@ -150,56 +230,34 @@ export function Accounting() {
     link.href = url;
     link.download = "Accounting_Ledger.csv";
     link.click();
+    URL.revokeObjectURL(url);
   };
 
   const generateQuarterlyReport = (quarter: number) => {
     const doc = new jsPDF();
-    let textStartX = 14;
-    
-    if (churchSettings && churchSettings.logo) {
-      try {
-        doc.addImage(churchSettings.logo, 'JPEG', 14, 12, 18, 18);
-        textStartX = 36;
-      } catch (err) {
-        console.error("Error inserting logo into PDF:", err);
-      }
-    }
-    
-    if (churchSettings) {
-      doc.setFontSize(18);
-      doc.text(churchSettings.name.toUpperCase(), textStartX, 20);
-      doc.setFontSize(10);
-      doc.text(`${churchSettings.branch || 'Main Branch'} • ${churchSettings.district || 'District'}`, textStartX, 28);
-    } else {
-      doc.setFontSize(18);
-      doc.text("Financial Ledger", 14, 20);
-    }
-
     const quarterNames = ["Q1 (Jan - Mar)", "Q2 (Apr - Jun)", "Q3 (Jul - Sep)", "Q4 (Oct - Dec)"];
     const qName = quarterNames[quarter - 1];
-    
-    doc.setFontSize(14);
-    doc.text(`${reportYear} ${qName} Financial Report`, 14, 45);
+    const yStart = drawPdfBrandingHeader(doc, `${reportYear} ${qName} Financial Report`);
 
     const startMonth = (quarter - 1) * 3;
     const qTransactions = transactions.filter(t => {
-      const d = new Date(t.date);
+      const d = parseLocalDateSafe(t.date);
       return d.getFullYear() === reportYear && d.getMonth() >= startMonth && d.getMonth() < startMonth + 3;
     });
 
     const income = qTransactions.filter(t => t.type === 'income').reduce((sum, t) => sum + t.amount, 0);
     const expense = qTransactions.filter(t => t.type === 'expense').reduce((sum, t) => sum + t.amount, 0);
 
-    doc.setFontSize(11);
-    doc.text(`Total Income: $${income.toLocaleString(undefined, {minimumFractionDigits: 2})}`, 14, 55);
-    doc.text(`Total Expenses: $${expense.toLocaleString(undefined, {minimumFractionDigits: 2})}`, 14, 62);
-    doc.text(`Net Balance: $${(income - expense).toLocaleString(undefined, {minimumFractionDigits: 2})}`, 14, 69);
+    doc.setFontSize(10.5);
+    doc.text(`Total Income: $${income.toLocaleString(undefined, {minimumFractionDigits: 2})}`, 14, yStart + 2);
+    doc.text(`Total Expenses: $${expense.toLocaleString(undefined, {minimumFractionDigits: 2})}`, 14, yStart + 9);
+    doc.text(`Net Balance: $${(income - expense).toLocaleString(undefined, {minimumFractionDigits: 2})}`, 14, yStart + 16);
 
     autoTable(doc, {
-      startY: 75,
+      startY: yStart + 22,
       head: [['Date', 'Type', 'Category', 'Amount']],
       body: qTransactions.map(t => [
-        format(new Date(t.date), 'MMM dd, yyyy'),
+        format(parseLocalDateSafe(t.date), 'MMM dd, yyyy'),
         t.type.toUpperCase(),
         t.category,
         `$${t.amount.toLocaleString(undefined, {minimumFractionDigits: 2})}`
@@ -214,54 +272,27 @@ export function Accounting() {
 
   const generateMonthlyReport = (monthIndex: number) => {
     const doc = new jsPDF();
-    let textStartX = 14;
-    
-    if (churchSettings && churchSettings.logo) {
-      try {
-        doc.addImage(churchSettings.logo, 'JPEG', 14, 12, 18, 18);
-        textStartX = 36;
-      } catch (err) {
-        console.error("Error inserting logo into PDF:", err);
-      }
-    }
-    
-    if (churchSettings) {
-      doc.setFontSize(18);
-      doc.text(churchSettings.name.toUpperCase(), textStartX, 20);
-      doc.setFontSize(10);
-      doc.text(`${churchSettings.branch || 'Main Branch'} • ${churchSettings.district || 'District'}`, textStartX, 28);
-    } else {
-      doc.setFontSize(18);
-      doc.text("Financial Ledger", 14, 20);
-    }
-
-    const months = [
-      "January", "February", "March", "April", "May", "June",
-      "July", "August", "September", "October", "November", "December"
-    ];
-    const mName = months[monthIndex];
-    
-    doc.setFontSize(14);
-    doc.text(`${reportYear} ${mName} Financial Report`, 14, 45);
+    const mName = MONTHS_LIST[monthIndex];
+    const yStart = drawPdfBrandingHeader(doc, `${reportYear} ${mName} Financial Report`);
 
     const mTransactions = transactions.filter(t => {
-      const d = new Date(t.date);
+      const d = parseLocalDateSafe(t.date);
       return d.getFullYear() === reportYear && d.getMonth() === monthIndex;
     });
 
     const income = mTransactions.filter(t => t.type === 'income').reduce((sum, t) => sum + t.amount, 0);
     const expense = mTransactions.filter(t => t.type === 'expense').reduce((sum, t) => sum + t.amount, 0);
 
-    doc.setFontSize(11);
-    doc.text(`Total Income: $${income.toLocaleString(undefined, {minimumFractionDigits: 2})}`, 14, 55);
-    doc.text(`Total Expenses: $${expense.toLocaleString(undefined, {minimumFractionDigits: 2})}`, 14, 62);
-    doc.text(`Net Balance: $${(income - expense).toLocaleString(undefined, {minimumFractionDigits: 2})}`, 14, 69);
+    doc.setFontSize(10.5);
+    doc.text(`Total Income: $${income.toLocaleString(undefined, {minimumFractionDigits: 2})}`, 14, yStart + 2);
+    doc.text(`Total Expenses: $${expense.toLocaleString(undefined, {minimumFractionDigits: 2})}`, 14, yStart + 9);
+    doc.text(`Net Balance: $${(income - expense).toLocaleString(undefined, {minimumFractionDigits: 2})}`, 14, yStart + 16);
 
     autoTable(doc, {
-      startY: 75,
+      startY: yStart + 22,
       head: [['Date', 'Type', 'Category', 'Amount']],
       body: mTransactions.map(t => [
-        format(new Date(t.date), 'MMM dd, yyyy'),
+        format(parseLocalDateSafe(t.date), 'MMM dd, yyyy'),
         t.type.toUpperCase(),
         t.category,
         `$${t.amount.toLocaleString(undefined, {minimumFractionDigits: 2})}`
@@ -276,40 +307,16 @@ export function Accounting() {
 
   const generateWeeklyReport = (startDateStr: string) => {
     if (!startDateStr) return;
-    const start = new Date(startDateStr);
+    const start = parseLocalDateSafe(startDateStr);
     const end = new Date(start);
     end.setDate(start.getDate() + 6);
 
     const doc = new jsPDF();
-    let textStartX = 14;
-    
-    if (churchSettings && churchSettings.logo) {
-      try {
-        doc.addImage(churchSettings.logo, 'JPEG', 14, 12, 18, 18);
-        textStartX = 36;
-      } catch (err) {
-        console.error("Error inserting logo into PDF:", err);
-      }
-    }
-    
-    if (churchSettings) {
-      doc.setFontSize(18);
-      doc.text(churchSettings.name.toUpperCase(), textStartX, 20);
-      doc.setFontSize(10);
-      doc.text(`${churchSettings.branch || 'Main Branch'} • ${churchSettings.district || 'District'}`, textStartX, 28);
-    } else {
-      doc.setFontSize(18);
-      doc.text("Financial Ledger", 14, 20);
-    }
-
-    doc.setFontSize(14);
     const dateRangeStr = `${format(start, 'MMM dd, yyyy')} — ${format(end, 'MMM dd, yyyy')}`;
-    doc.text(`Weekly Financial Report`, 14, 45);
-    doc.setFontSize(11);
-    doc.text(`Period: ${dateRangeStr}`, 14, 51);
+    const yStart = drawPdfBrandingHeader(doc, `Weekly Financial Report`, `Period: ${dateRangeStr}`);
 
     const wTransactions = transactions.filter(t => {
-      const d = new Date(t.date);
+      const d = parseLocalDateSafe(t.date);
       d.setHours(0,0,0,0);
       const s = new Date(start);
       const e = new Date(end);
@@ -321,15 +328,16 @@ export function Accounting() {
     const income = wTransactions.filter(t => t.type === 'income').reduce((sum, t) => sum + t.amount, 0);
     const expense = wTransactions.filter(t => t.type === 'expense').reduce((sum, t) => sum + t.amount, 0);
 
-    doc.text(`Total Income: $${income.toLocaleString(undefined, {minimumFractionDigits: 2})}`, 14, 61);
-    doc.text(`Total Expenses: $${expense.toLocaleString(undefined, {minimumFractionDigits: 2})}`, 14, 68);
-    doc.text(`Net Balance: $${(income - expense).toLocaleString(undefined, {minimumFractionDigits: 2})}`, 14, 75);
+    doc.setFontSize(10.5);
+    doc.text(`Total Income: $${income.toLocaleString(undefined, {minimumFractionDigits: 2})}`, 14, yStart + 2);
+    doc.text(`Total Expenses: $${expense.toLocaleString(undefined, {minimumFractionDigits: 2})}`, 14, yStart + 9);
+    doc.text(`Net Balance: $${(income - expense).toLocaleString(undefined, {minimumFractionDigits: 2})}`, 14, yStart + 16);
 
     autoTable(doc, {
-      startY: 82,
+      startY: yStart + 22,
       head: [['Date', 'Type', 'Category', 'Amount']],
       body: wTransactions.map(t => [
-        format(new Date(t.date), 'MMM dd, yyyy'),
+        format(parseLocalDateSafe(t.date), 'MMM dd, yyyy'),
         t.type.toUpperCase(),
         t.category,
         `$${t.amount.toLocaleString(undefined, {minimumFractionDigits: 2})}`
@@ -342,15 +350,341 @@ export function Accounting() {
     doc.save(`Weekly_Report_${format(start, 'yyyyMMdd')}_to_${format(end, 'yyyyMMdd')}.pdf`);
   };
 
+  // --- Per-User Contributions Report Computed Data ---
+  const perUserData = useMemo(() => {
+    const incomeEntries = transactions.filter(t => t.type === 'income');
+
+    const normalized = incomeEntries.map(t => {
+      const d = parseLocalDateSafe(t.date);
+      const year = d.getFullYear();
+      const monthIdx = d.getMonth();
+      const monthName = MONTHS_LIST[monthIdx];
+      const matchedMember = t.memberId && t.memberId > 0 ? members.find(m => m.id === t.memberId) : null;
+      const matchedEvent = t.eventId
+        ? events.find(e => e.id === t.eventId)
+        : events.find(e => `${e.name} Contribution` === t.category);
+
+      let userKey = 'anonymous';
+      let userName = 'Visitor / Guest (Anonymous)';
+      let userRole = 'Guest';
+
+      if (t.memberId === -1) {
+        userKey = 'collective';
+        userName = 'Collective Church Contribution';
+        userRole = 'Congregation';
+      } else if (matchedMember) {
+        userKey = `member:${matchedMember.id}`;
+        userName = matchedMember.fullName;
+        userRole = matchedMember.position || matchedMember.group || 'Member';
+      } else if (t.memberId && t.memberId > 0) {
+        userKey = `member:${t.memberId}`;
+        userName = `Member #${t.memberId}`;
+        userRole = 'Member';
+      }
+
+      const eventOrCategory = matchedEvent
+        ? matchedEvent.name
+        : t.category.endsWith(' Contribution')
+        ? t.category.replace(/ Contribution$/, '')
+        : t.category;
+
+      return {
+        id: t.id,
+        date: format(d, 'yyyy-MM-dd'),
+        displayDate: format(d, 'MMM dd, yyyy'),
+        year,
+        monthIdx,
+        monthName,
+        userKey,
+        userName,
+        userRole,
+        eventOrCategory,
+        rawCategory: t.category,
+        isEventLinked: Boolean(matchedEvent || t.category.endsWith(' Contribution')),
+        amount: Number(t.amount) || 0,
+        notes: t.notes || ''
+      };
+    });
+
+    const availableYears = Array.from(new Set(normalized.map(r => r.year))).sort((a, b) => b - a);
+    const availableEvents = Array.from(new Set([
+      ...events.map(e => e.name),
+      ...normalized.map(r => r.eventOrCategory)
+    ])).sort((a, b) => a.localeCompare(b));
+
+    const filtered = normalized.filter(r => {
+      if (perUserYear !== 'all' && String(r.year) !== perUserYear) return false;
+      if (perUserMonth !== 'all' && String(r.monthIdx) !== perUserMonth) return false;
+      if (perUserEvent !== 'all' && r.eventOrCategory !== perUserEvent) return false;
+      if (perUserContributor !== 'all' && r.userKey !== perUserContributor) return false;
+      return true;
+    });
+
+    // Rollup 1: Per-User Summary
+    const userSummaryMap = new Map<string, {
+      userKey: string;
+      userName: string;
+      userRole: string;
+      totalAmount: number;
+      entryCount: number;
+      eventsSet: Set<string>;
+      yearsSet: Set<number>;
+    }>();
+
+    // Rollup 2: Per-User x Year x Month x Event Breakdown
+    const matrixMap = new Map<string, {
+      year: number;
+      monthIdx: number;
+      monthName: string;
+      userName: string;
+      userRole: string;
+      eventOrCategory: string;
+      entries: number;
+      subtotal: number;
+    }>();
+
+    for (const row of filtered) {
+      const existingUser = userSummaryMap.get(row.userKey);
+      if (existingUser) {
+        existingUser.totalAmount += row.amount;
+        existingUser.entryCount += 1;
+        existingUser.eventsSet.add(row.eventOrCategory);
+        existingUser.yearsSet.add(row.year);
+      } else {
+        userSummaryMap.set(row.userKey, {
+          userKey: row.userKey,
+          userName: row.userName,
+          userRole: row.userRole,
+          totalAmount: row.amount,
+          entryCount: 1,
+          eventsSet: new Set([row.eventOrCategory]),
+          yearsSet: new Set([row.year])
+        });
+      }
+
+      const matrixKey = `${row.userKey}__${row.year}__${row.monthIdx}__${row.eventOrCategory}`;
+      const existingMatrix = matrixMap.get(matrixKey);
+      if (existingMatrix) {
+        existingMatrix.entries += 1;
+        existingMatrix.subtotal += row.amount;
+      } else {
+        matrixMap.set(matrixKey, {
+          year: row.year,
+          monthIdx: row.monthIdx,
+          monthName: row.monthName,
+          userName: row.userName,
+          userRole: row.userRole,
+          eventOrCategory: row.eventOrCategory,
+          entries: 1,
+          subtotal: row.amount
+        });
+      }
+    }
+
+    const userSummary = Array.from(userSummaryMap.values())
+      .map(u => ({
+        ...u,
+        eventsList: Array.from(u.eventsSet),
+        yearsList: Array.from(u.yearsSet).sort((a, b) => b - a)
+      }))
+      .sort((a, b) => b.totalAmount - a.totalAmount);
+
+    const breakdown = Array.from(matrixMap.values()).sort((a, b) => {
+      if (b.year !== a.year) return b.year - a.year;
+      if (b.monthIdx !== a.monthIdx) return b.monthIdx - a.monthIdx;
+      return b.subtotal - a.subtotal;
+    });
+
+    const totalFilteredAmount = filtered.reduce((sum, r) => sum + r.amount, 0);
+    const activeEventCategoriesCount = new Set(filtered.map(r => r.eventOrCategory)).size;
+
+    return {
+      availableYears,
+      availableEvents,
+      filtered,
+      userSummary,
+      breakdown,
+      totalFilteredAmount,
+      activeEventCategoriesCount
+    };
+  }, [transactions, members, events, perUserYear, perUserMonth, perUserEvent, perUserContributor]);
+
+  const getPerUserFilterSummary = () => {
+    const yearLabel = perUserYear === 'all' ? 'All Years' : perUserYear;
+    const monthLabel = perUserMonth === 'all' ? 'All Months' : MONTHS_LIST[Number(perUserMonth)];
+    const eventLabel = perUserEvent === 'all' ? 'All Events & Categories' : perUserEvent;
+    let contribLabel = 'All Contributors';
+    if (perUserContributor === 'collective') contribLabel = 'Collective Church Contribution';
+    else if (perUserContributor === 'anonymous') contribLabel = 'Visitor / Guest (Anonymous)';
+    else if (perUserContributor.startsWith('member:')) {
+      const mId = Number(perUserContributor.replace('member:', ''));
+      contribLabel = members.find(m => m.id === mId)?.fullName || `Member #${mId}`;
+    }
+    return `Year: ${yearLabel} • Month: ${monthLabel} • Event: ${eventLabel} • Contributor: ${contribLabel}`;
+  };
+
+  const generatePerUserPDF = () => {
+    const doc = new jsPDF();
+    const filterSubtitle = getPerUserFilterSummary();
+    const yStart = drawPdfBrandingHeader(
+      doc,
+      "Per-User Contributions & Event Report",
+      `${filterSubtitle} | Generated ${format(new Date(), 'MMM dd, yyyy HH:mm')}`
+    );
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10);
+    doc.text(
+      `Total Contributed: $${perUserData.totalFilteredAmount.toLocaleString(undefined, { minimumFractionDigits: 2 })}   |   Contributors: ${perUserData.userSummary.length}   |   Entries: ${perUserData.filtered.length}   |   Events/Categories: ${perUserData.activeEventCategoriesCount}`,
+      14,
+      yStart + 2,
+      { maxWidth: 182 }
+    );
+
+    doc.setFontSize(11);
+    doc.text("1. Per-User Summary Totals", 14, yStart + 12);
+    autoTable(doc, {
+      startY: yStart + 15,
+      head: [['Contributor', 'Role / Group', 'Events & Categories Supported', 'Entries', 'Total ($)' ]],
+      body: perUserData.userSummary.map(u => [
+        u.userName,
+        u.userRole,
+        u.eventsList.join(', '),
+        String(u.entryCount),
+        `$${u.totalAmount.toLocaleString(undefined, { minimumFractionDigits: 2 })}`
+      ]),
+      theme: 'grid',
+      headStyles: { fillColor: [15, 23, 42] },
+      styles: { fontSize: 8 }
+    });
+
+    const afterSummaryY = ((doc as any).lastAutoTable?.finalY || yStart + 40) + 10;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11);
+    doc.text("2. Contributions Per User / Month / Event / Year", 14, afterSummaryY);
+    autoTable(doc, {
+      startY: afterSummaryY + 3,
+      head: [['Year', 'Month', 'Contributor', 'Event / Category', 'Entries', 'Subtotal ($)']],
+      body: perUserData.breakdown.map(b => [
+        String(b.year),
+        b.monthName,
+        b.userName,
+        b.eventOrCategory,
+        String(b.entries),
+        `$${b.subtotal.toLocaleString(undefined, { minimumFractionDigits: 2 })}`
+      ]),
+      theme: 'grid',
+      headStyles: { fillColor: [30, 41, 59] },
+      styles: { fontSize: 8 }
+    });
+
+    const afterMatrixY = ((doc as any).lastAutoTable?.finalY || afterSummaryY + 30) + 10;
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11);
+    doc.text("3. Detailed Contribution Ledger", 14, afterMatrixY);
+    autoTable(doc, {
+      startY: afterMatrixY + 3,
+      head: [['Date', 'Year', 'Month', 'Contributor', 'Event / Category', 'Notes', 'Amount ($)']],
+      body: perUserData.filtered.map(r => [
+        r.date,
+        String(r.year),
+        r.monthName,
+        r.userName,
+        r.eventOrCategory,
+        r.notes || '—',
+        `$${r.amount.toLocaleString(undefined, { minimumFractionDigits: 2 })}`
+      ]),
+      theme: 'grid',
+      headStyles: { fillColor: [15, 23, 42] },
+      styles: { fontSize: 7.5 }
+    });
+
+    // Add branded footer on all pages
+    const pageCount = doc.getNumberOfPages();
+    for (let i = 1; i <= pageCount; i++) {
+      doc.setPage(i);
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(8);
+      doc.setTextColor(100, 116, 139);
+      doc.text(`${branding.name}${branding.branch ? ` (${branding.branch})` : ''} — Per-User Contributions Report`, 14, 288);
+      doc.text(`Page ${i} of ${pageCount}`, 196, 288, { align: 'right' });
+    }
+
+    const fileSuffix = `${perUserYear === 'all' ? 'AllYears' : perUserYear}_${perUserMonth === 'all' ? 'AllMonths' : MONTHS_LIST[Number(perUserMonth)]}`;
+    doc.save(`Per_User_Contributions_${fileSuffix}.pdf`);
+  };
+
+  const generatePerUserCSV = () => {
+    const csvCell = (val: string | number) => `"${String(val).replace(/"/g, '""')}"`;
+    const orgDetails = [branding.branch, branding.district, branding.province].filter(Boolean).join(' • ');
+    const contactDetails = [branding.venue || branding.address, branding.phone, branding.email].filter(Boolean).join(' | ');
+
+    const lines: string[] = [
+      [csvCell('CHURCH NAME'), csvCell(branding.name)].join(','),
+      [csvCell('BRANCH / DISTRICT / PROVINCE'), csvCell(orgDetails || 'Main Branch')].join(','),
+      [csvCell('VENUE & CONTACT'), csvCell(contactDetails || 'N/A')].join(','),
+      [csvCell('REPORT'), csvCell('Per-User Contributions & Event Report')].join(','),
+      [csvCell('FILTERS APPLIED'), csvCell(getPerUserFilterSummary())].join(','),
+      [csvCell('GENERATED AT'), csvCell(format(new Date(), 'yyyy-MM-dd HH:mm'))].join(','),
+      [csvCell('TOTAL CONTRIBUTED'), csvCell(`$${perUserData.totalFilteredAmount.toFixed(2)}`)].join(','),
+      '',
+      csvCell('SECTION 1: PER-USER SUMMARY'),
+      ['Contributor', 'Role / Group', 'Years', 'Events & Categories Supported', 'Entries', 'Total Contributed ($)'].map(csvCell).join(','),
+      ...perUserData.userSummary.map(u => [
+        u.userName,
+        u.userRole,
+        u.yearsList.join('; '),
+        u.eventsList.join('; '),
+        u.entryCount,
+        u.totalAmount.toFixed(2)
+      ].map(csvCell).join(',')),
+      '',
+      csvCell('SECTION 2: PER-USER / MONTH / EVENT / YEAR BREAKDOWN'),
+      ['Year', 'Month', 'Contributor', 'Role / Group', 'Event / Category', 'Entries', 'Subtotal ($)'].map(csvCell).join(','),
+      ...perUserData.breakdown.map(b => [
+        b.year,
+        b.monthName,
+        b.userName,
+        b.userRole,
+        b.eventOrCategory,
+        b.entries,
+        b.subtotal.toFixed(2)
+      ].map(csvCell).join(',')),
+      '',
+      csvCell('SECTION 3: DETAILED CONTRIBUTION ENTRIES'),
+      ['Date', 'Year', 'Month', 'Contributor', 'Role / Group', 'Event / Category', 'Notes', 'Amount ($)'].map(csvCell).join(','),
+      ...perUserData.filtered.map(r => [
+        r.date,
+        r.year,
+        r.monthName,
+        r.userName,
+        r.userRole,
+        r.eventOrCategory,
+        r.notes,
+        r.amount.toFixed(2)
+      ].map(csvCell).join(','))
+    ];
+
+    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    const fileSuffix = `${perUserYear === 'all' ? 'AllYears' : perUserYear}_${perUserMonth === 'all' ? 'AllMonths' : MONTHS_LIST[Number(perUserMonth)]}`;
+    link.download = `Per_User_Contributions_${fileSuffix}.csv`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!permissions.canWriteAccounting) return;
+    setFormError(null);
     try {
       let finalMemberId: number | null = null;
       if (activeTab === 'income') {
         if (memberOption === 'new') {
           if (!newMemberName.trim()) {
-            alert('Please provide a valid new member name.');
+            setFormError('Please provide a valid new member name.');
             return;
           }
           const addedId = await db.members.add({
@@ -390,17 +724,18 @@ export function Accounting() {
       setForm({ ...form, amount: 0, notes: "" });
       setMemberOption("anonymous");
       setNewMemberName("");
+      setFormError(null);
       setShowAddForm(false);
     } catch (error) {
       console.error(error);
-      alert('Failed to save transaction');
+      setFormError('Failed to save transaction. Please try again.');
     }
   };
 
   // Monthly Data Calculation
   const monthlyDataMap = transactions.reduce((acc, t) => {
     if (t.type !== 'income') return acc;
-    const month = format(new Date(t.date), 'MMM yyyy');
+    const month = format(parseLocalDateSafe(t.date), 'MMM yyyy');
     if (!acc[month]) {
       acc[month] = { month, sundayCollections: 0, otherOfferings: 0, sortKey: t.date.substring(0, 7) };
     }
@@ -426,7 +761,7 @@ export function Accounting() {
               </span>
             )}
           </div>
-          <p className="mt-1 text-xs md:text-sm text-slate-400">Manage church funds, incoming offerings, and expenses.</p>
+          <p className="mt-1 text-xs md:text-sm text-slate-400">Manage church funds, incoming offerings, member contributions, and branded reports.</p>
         </div>
 
         {viewMode === 'ledger' && (
@@ -449,7 +784,7 @@ export function Accounting() {
             </button>
             {permissions.canWriteAccounting && (
               <button
-                onClick={() => setShowAddForm(!showAddForm)}
+                onClick={() => { setFormError(null); setShowAddForm(!showAddForm); }}
                 className="w-full sm:w-auto inline-flex justify-center items-center gap-1.5 md:gap-2 bg-gold-500 hover:bg-gold-600 text-midnight-950 px-3 py-1.5 md:px-4 md:py-2 rounded-md font-bold text-xs md:text-sm transition shadow-[0_0_15px_rgba(251,191,36,0.15)] col-span-2 mt-2 sm:mt-0"
               >
                 <Plus className="w-3.5 h-3.5 md:w-4 md:h-4 shrink-0" />
@@ -458,20 +793,48 @@ export function Accounting() {
             )}
           </div>
         )}
+
+        {viewMode === 'per-user' && (
+          <div className="flex flex-wrap gap-2 md:gap-2.5">
+            <button
+              disabled={perUserData.filtered.length === 0}
+              onClick={generatePerUserPDF}
+              className="inline-flex items-center gap-1.5 md:gap-2 bg-midnight-800 hover:bg-midnight-700 text-slate-200 px-3 py-1.5 md:px-4 md:py-2 rounded-md font-medium text-xs md:text-sm transition flex-1 sm:flex-none justify-center disabled:opacity-50"
+            >
+              <Download className="w-3.5 h-3.5 md:w-4 md:h-4 text-blue-400 shrink-0" />
+              <span className="truncate">Export Branded PDF</span>
+            </button>
+            <button
+              disabled={perUserData.filtered.length === 0}
+              onClick={generatePerUserCSV}
+              className="inline-flex items-center gap-1.5 md:gap-2 bg-midnight-800 hover:bg-midnight-700 text-slate-200 px-3 py-1.5 md:px-4 md:py-2 rounded-md font-medium text-xs md:text-sm transition flex-1 sm:flex-none justify-center disabled:opacity-50"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5 md:w-4 md:h-4 text-emerald-400 shrink-0" />
+              <span className="truncate">Export Branded CSV</span>
+            </button>
+          </div>
+        )}
       </div>
 
-      <div className="flex border-b border-midnight-800">
+      <div className="flex overflow-x-auto border-b border-midnight-800">
         <button
           onClick={() => setViewMode('ledger')}
-          className={`px-4 xl:px-6 py-2.5 md:py-3 font-bold text-xs md:text-sm border-b-2 transition-colors ${viewMode === 'ledger' ? 'border-gold-500 text-gold-500' : 'border-transparent text-slate-400 hover:text-slate-200 hover:border-midnight-700'}`}
+          className={`px-4 xl:px-6 py-2.5 md:py-3 font-bold text-xs md:text-sm border-b-2 transition-colors whitespace-nowrap ${viewMode === 'ledger' ? 'border-gold-500 text-gold-500' : 'border-transparent text-slate-400 hover:text-slate-200 hover:border-midnight-700'}`}
         >
           Ledger & Transactions
         </button>
         <button
           onClick={() => setViewMode('reports')}
-          className={`px-4 xl:px-6 py-2.5 md:py-3 font-bold text-xs md:text-sm border-b-2 transition-colors ${viewMode === 'reports' ? 'border-gold-500 text-gold-500' : 'border-transparent text-slate-400 hover:text-slate-200 hover:border-midnight-700'}`}
+          className={`px-4 xl:px-6 py-2.5 md:py-3 font-bold text-xs md:text-sm border-b-2 transition-colors whitespace-nowrap ${viewMode === 'reports' ? 'border-gold-500 text-gold-500' : 'border-transparent text-slate-400 hover:text-slate-200 hover:border-midnight-700'}`}
         >
           Financial Reports
+        </button>
+        <button
+          onClick={() => setViewMode('per-user')}
+          className={`px-4 xl:px-6 py-2.5 md:py-3 font-bold text-xs md:text-sm border-b-2 transition-colors whitespace-nowrap inline-flex items-center gap-1.5 ${viewMode === 'per-user' ? 'border-gold-500 text-gold-500' : 'border-transparent text-slate-400 hover:text-slate-200 hover:border-midnight-700'}`}
+        >
+          <Users className="w-3.5 h-3.5" />
+          <span>Per-User Contributions</span>
         </button>
       </div>
 
@@ -690,6 +1053,297 @@ export function Accounting() {
              )}
           </div>
         </div>
+      ) : viewMode === 'per-user' ? (
+        <div className="space-y-6">
+          {/* Church Branding Header Preview */}
+          <div className="bg-midnight-900 border border-midnight-800 rounded-xl p-4 md:p-6 neon-glow flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+            <div className="flex items-center gap-4 min-w-0">
+              {branding.logo ? (
+                <img
+                  src={branding.logo}
+                  alt={branding.name}
+                  className="w-14 h-14 md:w-16 md:h-16 rounded-xl object-cover border border-gold-500/40 bg-midnight-950 shrink-0"
+                />
+              ) : (
+                <div className="w-14 h-14 md:w-16 md:h-16 rounded-xl bg-midnight-950 border border-midnight-700 flex items-center justify-center shrink-0">
+                  <Building2 className="w-7 h-7 text-gold-500" />
+                </div>
+              )}
+              <div className="min-w-0">
+                <p className="text-[10px] font-bold uppercase tracking-widest text-gold-400">Church-Branded Contributions Statement</p>
+                <h3 className="text-lg md:text-xl font-display font-bold text-white truncate">{branding.name}</h3>
+                <p className="text-xs text-slate-400 truncate">
+                  {[branding.branch || 'Main Branch', branding.district, branding.province].filter(Boolean).join(' • ')}
+                </p>
+                <p className="text-[11px] text-slate-500 truncate mt-0.5">
+                  {[branding.venue || branding.address, branding.phone, branding.email].filter(Boolean).join(' | ') || 'Configure full church details in Settings for report headers'}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2 w-full sm:w-auto shrink-0">
+              <button
+                type="button"
+                disabled={perUserData.filtered.length === 0}
+                onClick={generatePerUserPDF}
+                className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 bg-gold-500 hover:bg-gold-600 text-midnight-950 font-bold px-3.5 py-2 rounded-lg text-xs transition disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5" />
+                PDF Report
+              </button>
+              <button
+                type="button"
+                disabled={perUserData.filtered.length === 0}
+                onClick={generatePerUserCSV}
+                className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 bg-midnight-800 hover:bg-midnight-700 border border-midnight-700 text-emerald-400 font-bold px-3.5 py-2 rounded-lg text-xs transition disabled:opacity-50"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5" />
+                CSV Export
+              </button>
+            </div>
+          </div>
+
+          {/* Filter Bar */}
+          <div className="bg-midnight-900 border border-midnight-800 rounded-xl p-4 md:p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h4 className="text-xs font-bold uppercase tracking-widest text-slate-400 flex items-center gap-2">
+                <Filter className="w-3.5 h-3.5 text-gold-500" />
+                Filter Contributions (User / Month / Event / Year)
+              </h4>
+              {(perUserYear !== 'all' || perUserMonth !== 'all' || perUserEvent !== 'all' || perUserContributor !== 'all') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPerUserYear('all');
+                    setPerUserMonth('all');
+                    setPerUserEvent('all');
+                    setPerUserContributor('all');
+                  }}
+                  className="text-[11px] font-bold text-gold-400 hover:text-gold-300 transition"
+                >
+                  Reset Filters
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <div>
+                <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Year</label>
+                <select
+                  value={perUserYear}
+                  onChange={e => setPerUserYear(e.target.value)}
+                  className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-gold-500 font-semibold"
+                >
+                  <option value="all">All Years</option>
+                  {perUserData.availableYears.map(y => (
+                    <option key={y} value={String(y)}>{y}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Month</label>
+                <select
+                  value={perUserMonth}
+                  onChange={e => setPerUserMonth(e.target.value)}
+                  className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-gold-500 font-semibold"
+                >
+                  <option value="all">All Months</option>
+                  {MONTHS_LIST.map((m, idx) => (
+                    <option key={m} value={String(idx)}>{m}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Event / Category</label>
+                <select
+                  value={perUserEvent}
+                  onChange={e => setPerUserEvent(e.target.value)}
+                  className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-gold-500 font-semibold"
+                >
+                  <option value="all">All Events &amp; Categories</option>
+                  {perUserData.availableEvents.map(evName => (
+                    <option key={evName} value={evName}>{evName}</option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Contributor / User</label>
+                <select
+                  value={perUserContributor}
+                  onChange={e => setPerUserContributor(e.target.value)}
+                  className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-gold-500 font-semibold"
+                >
+                  <option value="all">All Contributors</option>
+                  <option value="collective">Collective Church Contribution</option>
+                  <option value="anonymous">Visitor / Guest (Anonymous)</option>
+                  {members.map(m => (
+                    <option key={m.id} value={`member:${m.id}`}>{m.fullName}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          </div>
+
+          {/* KPI Strip */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 md:gap-4">
+            <div className="bg-midnight-900 border border-midnight-800 rounded-xl p-4">
+              <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400">Filtered Total</p>
+              <p className="mt-1 text-xl md:text-2xl font-black text-emerald-400 truncate">
+                ${perUserData.totalFilteredAmount.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+              </p>
+            </div>
+            <div className="bg-midnight-900 border border-midnight-800 rounded-xl p-4">
+              <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400">Contributors</p>
+              <p className="mt-1 text-xl md:text-2xl font-black text-white">{perUserData.userSummary.length}</p>
+            </div>
+            <div className="bg-midnight-900 border border-midnight-800 rounded-xl p-4">
+              <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400">Events / Categories</p>
+              <p className="mt-1 text-xl md:text-2xl font-black text-gold-400">{perUserData.activeEventCategoriesCount}</p>
+            </div>
+            <div className="bg-midnight-900 border border-midnight-800 rounded-xl p-4">
+              <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400">Contribution Entries</p>
+              <p className="mt-1 text-xl md:text-2xl font-black text-blue-400">{perUserData.filtered.length}</p>
+            </div>
+          </div>
+
+          {/* 1. Per-User Summary Table */}
+          <div className="bg-midnight-900 border border-midnight-800 rounded-xl overflow-hidden neon-glow">
+            <div className="px-4 md:px-6 py-4 border-b border-midnight-800 flex items-center justify-between">
+              <h3 className="text-sm md:text-base font-bold text-slate-200 flex items-center gap-2">
+                <Users className="w-4 h-4 text-gold-500" />
+                Per-User Contribution Summary
+              </h3>
+              <span className="text-[10px] font-mono text-slate-500">{perUserData.userSummary.length} contributors</span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs md:text-sm whitespace-nowrap">
+                <thead className="bg-midnight-950 text-slate-400 font-semibold text-[10px] uppercase tracking-wider">
+                  <tr>
+                    <th className="px-5 py-3.5 border-b border-midnight-800">Contributor</th>
+                    <th className="px-5 py-3.5 border-b border-midnight-800">Role / Group</th>
+                    <th className="px-5 py-3.5 border-b border-midnight-800">Events &amp; Categories Supported</th>
+                    <th className="px-5 py-3.5 border-b border-midnight-800 text-center">Entries</th>
+                    <th className="px-5 py-3.5 border-b border-midnight-800 text-right">Total Contributed</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-midnight-800 text-slate-300">
+                  {perUserData.userSummary.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="px-6 py-8 text-center text-slate-500">
+                        No contributions match the selected filters.
+                      </td>
+                    </tr>
+                  ) : (
+                    perUserData.userSummary.map(u => (
+                      <tr key={u.userKey} className="hover:bg-midnight-800/40 transition">
+                        <td className="px-5 py-3.5 font-bold text-white">{u.userName}</td>
+                        <td className="px-5 py-3.5 text-slate-400">{u.userRole}</td>
+                        <td className="px-5 py-3.5 max-w-md truncate text-slate-300" title={u.eventsList.join(', ')}>
+                          {u.eventsList.join(', ')}
+                        </td>
+                        <td className="px-5 py-3.5 text-center font-mono text-slate-300">{u.entryCount}</td>
+                        <td className="px-5 py-3.5 text-right font-bold text-emerald-400">
+                          ${u.totalAmount.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* 2. Per-User x Month x Event x Year Matrix */}
+          <div className="bg-midnight-900 border border-midnight-800 rounded-xl overflow-hidden neon-glow">
+            <div className="px-4 md:px-6 py-4 border-b border-midnight-800 flex items-center justify-between">
+              <h3 className="text-sm md:text-base font-bold text-slate-200 flex items-center gap-2">
+                <Calendar className="w-4 h-4 text-blue-400" />
+                Breakdown Per User, Month, Event &amp; Year
+              </h3>
+              <span className="text-[10px] font-mono text-slate-500">{perUserData.breakdown.length} groupings</span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs md:text-sm whitespace-nowrap">
+                <thead className="bg-midnight-950 text-slate-400 font-semibold text-[10px] uppercase tracking-wider">
+                  <tr>
+                    <th className="px-5 py-3.5 border-b border-midnight-800">Year</th>
+                    <th className="px-5 py-3.5 border-b border-midnight-800">Month</th>
+                    <th className="px-5 py-3.5 border-b border-midnight-800">Contributor</th>
+                    <th className="px-5 py-3.5 border-b border-midnight-800">Event / Category</th>
+                    <th className="px-5 py-3.5 border-b border-midnight-800 text-center">Entries</th>
+                    <th className="px-5 py-3.5 border-b border-midnight-800 text-right">Subtotal</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-midnight-800 text-slate-300">
+                  {perUserData.breakdown.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="px-6 py-8 text-center text-slate-500">
+                        No monthly/event groupings match the selected filters.
+                      </td>
+                    </tr>
+                  ) : (
+                    perUserData.breakdown.map((b, idx) => (
+                      <tr key={`${b.year}-${b.monthIdx}-${b.userName}-${b.eventOrCategory}-${idx}`} className="hover:bg-midnight-800/40 transition">
+                        <td className="px-5 py-3 font-mono text-slate-400">{b.year}</td>
+                        <td className="px-5 py-3 font-medium text-slate-200">{b.monthName}</td>
+                        <td className="px-5 py-3 font-bold text-white">{b.userName}</td>
+                        <td className="px-5 py-3 text-gold-400 font-medium">{b.eventOrCategory}</td>
+                        <td className="px-5 py-3 text-center font-mono text-slate-400">{b.entries}</td>
+                        <td className="px-5 py-3 text-right font-bold text-emerald-400">
+                          ${b.subtotal.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* 3. Itemized Entries */}
+          <div className="bg-midnight-900 border border-midnight-800 rounded-xl overflow-hidden neon-glow">
+            <div className="px-4 md:px-6 py-4 border-b border-midnight-800 flex items-center justify-between">
+              <h3 className="text-sm md:text-base font-bold text-slate-200">Detailed Contribution Entries</h3>
+              <span className="text-[10px] font-mono text-slate-500">{perUserData.filtered.length} records</span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs md:text-sm whitespace-nowrap">
+                <thead className="bg-midnight-950 text-slate-400 font-semibold text-[10px] uppercase tracking-wider">
+                  <tr>
+                    <th className="px-5 py-3.5 border-b border-midnight-800">Date</th>
+                    <th className="px-5 py-3.5 border-b border-midnight-800">Contributor</th>
+                    <th className="px-5 py-3.5 border-b border-midnight-800">Event / Category</th>
+                    <th className="px-5 py-3.5 border-b border-midnight-800">Notes</th>
+                    <th className="px-5 py-3.5 border-b border-midnight-800 text-right">Amount</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-midnight-800 text-slate-300">
+                  {perUserData.filtered.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="px-6 py-8 text-center text-slate-500">
+                        No detailed contribution entries recorded for this filter.
+                      </td>
+                    </tr>
+                  ) : (
+                    perUserData.filtered.map((r, idx) => (
+                      <tr key={r.id ?? idx} className="hover:bg-midnight-800/40 transition">
+                        <td className="px-5 py-3 text-slate-300">{r.displayDate}</td>
+                        <td className="px-5 py-3 font-medium text-white">{r.userName}</td>
+                        <td className="px-5 py-3 text-slate-200">{r.eventOrCategory}</td>
+                        <td className="px-5 py-3 text-slate-500">{r.notes || '—'}</td>
+                        <td className="px-5 py-3 text-right font-bold text-emerald-400">
+                          +${r.amount.toLocaleString(undefined, { minimumFractionDigits: 2 })}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
       ) : (
         <>
           {/* Financial Summary */}
@@ -784,6 +1438,11 @@ export function Accounting() {
             </div>
             
             <form onSubmit={handleSubmit} className="p-4 md:p-6 grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6">
+             {formError && (
+               <div className="col-span-1 md:col-span-2 bg-rose-950/60 border border-rose-500/40 text-rose-300 px-3.5 py-2.5 rounded-lg text-xs font-semibold">
+                 {formError}
+               </div>
+             )}
              {activeTab === 'income' && (
                <div className="col-span-1 md:col-span-2 p-3 md:p-4 bg-midnight-950/40 rounded-lg border border-midnight-800 space-y-3 md:space-y-4">
                  <h4 className="text-[10px] md:text-xs font-bold text-slate-400 uppercase tracking-widest">1. Contributor (Member)</h4>
@@ -893,7 +1552,7 @@ export function Accounting() {
                   const matchedMember = t.memberId ? members.find(m => m.id === t.memberId) : null;
                   return (
                     <tr key={t.id} className="hover:bg-midnight-800/50 transition">
-                      <td className="px-6 py-4">{format(new Date(t.date), 'MMM dd, yyyy')}</td>
+                      <td className="px-6 py-4">{format(parseLocalDateSafe(t.date), 'MMM dd, yyyy')}</td>
                       <td className="px-6 py-4">
                         <span className={`inline-flex items-center px-2 py-1 rounded text-xs font-medium ${
                           t.type === 'income' ? 'bg-emerald-900/40 text-emerald-400' : 'bg-rose-900/40 text-rose-400'

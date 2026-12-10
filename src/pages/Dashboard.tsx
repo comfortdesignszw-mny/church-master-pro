@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db } from "@/db";
-import { Users, Wallet, Calendar as CalendarIcon, TrendingUp, Plus, UserPlus, FileText, Sparkles, BookOpen } from "lucide-react";
+import { Users, Wallet, Calendar as CalendarIcon, TrendingUp, Plus, UserPlus, FileText, Sparkles, BookOpen, CalendarPlus, ChevronLeft, ChevronRight } from "lucide-react";
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { Link } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
@@ -116,38 +116,49 @@ export function Dashboard() {
     });
   }, [members]);
 
+  // Parse YYYY-MM-DD strictly in local time to avoid UTC offset drift
+  const parseLocalDay = (dateStr?: string) => {
+    if (!dateStr) return null;
+    const parts = dateStr.split('-').map(Number);
+    if (parts.length !== 3 || parts.some(isNaN)) return null;
+    return new Date(parts[0], parts[1] - 1, parts[2], 0, 0, 0, 0);
+  };
+
   // Upcoming events
   const upcomingEventsList = React.useMemo(() => {
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+
     return events.filter(e => {
-      if (!e.date) return false;
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-
-      const end = e.endDate ? new Date(e.endDate) : new Date(e.date);
-      end.setHours(0, 0, 0, 0);
-
+      const start = parseLocalDay(e.date);
+      if (!start) return false;
+      const end = parseLocalDay(e.endDate) || start;
       return today <= end; // Keep oncoming and happening
-    }).sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+    }).sort((a, b) => {
+      const da = parseLocalDay(a.date)?.getTime() || 0;
+      const dbTime = parseLocalDay(b.date)?.getTime() || 0;
+      return da - dbTime;
+    });
   }, [events]);
 
+  const safeEventSlide = upcomingEventsList.length > 0 ? activeEventSlide % upcomingEventsList.length : 0;
+
   React.useEffect(() => {
-    if(upcomingEventsList.length <= 1) return;
+    if (upcomingEventsList.length <= 1) return;
     const timer = setInterval(() => {
       setActiveEventSlide(prev => (prev + 1) % upcomingEventsList.length);
-    }, 30000);
+    }, 8000);
     return () => clearInterval(timer);
   }, [upcomingEventsList.length]);
 
   // Chart Data preparation
   const passedEventsNames = React.useMemo(() => {
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
     return events.filter(e => {
-      if (!e.date) return true;
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-
-      const end = e.endDate ? new Date(e.endDate) : new Date(e.date);
-      end.setHours(0, 0, 0, 0);
-
+      const start = parseLocalDay(e.date);
+      if (!start) return true;
+      const end = parseLocalDay(e.endDate) || start;
       return today > end; // passed
     }).map(e => `${e.name} Contribution`);
   }, [events]);
@@ -205,45 +216,75 @@ export function Dashboard() {
           <div className="col-span-1 md:col-span-12 relative overflow-hidden bg-gradient-to-br from-gold-500 to-gold-600 rounded-xl shadow-[0_0_20px_rgba(251,191,36,0.3)] animate-in fade-in zoom-in-95 duration-500">
             <div 
               className="flex transition-transform duration-700 ease-in-out" 
-              style={{ transform: `translateX(-${activeEventSlide * 100}%)` }}
+              style={{ transform: `translateX(-${safeEventSlide * 100}%)` }}
             >
-              {upcomingEventsList.map(e => (
-                <Link 
-                  key={e.id} 
-                  to={`/events?eventId=${e.id}`} 
-                  className="min-w-full flex-shrink-0 p-4 md:p-6 flex items-center justify-between hover:brightness-110 active:scale-[0.99] transition duration-200 cursor-pointer"
-                >
-                  <div className="flex-1 min-w-0">
-                    <p className="text-[10px] md:text-sm font-black text-gold-950 uppercase tracking-widest mb-1 flex items-center gap-2">
-                       <CalendarIcon className="w-4 h-4 md:w-5 md:h-5 text-midnight-950" />
-                       Upcoming Event Alert
-                    </p>
-                    <h3 className="text-xl md:text-2xl lg:text-3xl font-black text-midnight-950 truncate leading-tight drop-shadow-sm">{e.name}</h3>
-                    <p className="text-midnight-950/80 text-[10px] md:text-xs font-bold mt-1 max-w-sm xl:max-w-xl truncate">
-                       {e.date} {e.time ? `• ${e.time}` : ''} {e.venue ? `• 📍 ${e.venue}` : ''}
-                    </p>
-                  </div>
-                  <div className="hidden md:flex ml-4 bg-midnight-950 px-4 py-2 rounded-xl border border-gold-400">
-                     <div className="text-center">
-                       <p className="text-[10px] font-black uppercase text-gold-400 tracking-wider">Target</p>
-                       <p className="text-lg font-black text-white">${e.expectedContribution?.toLocaleString(undefined, { minimumFractionDigits: 2 }) || '0.00'}</p>
-                     </div>
-                  </div>
-                </Link>
-              ))}
+              {upcomingEventsList.map(e => {
+                const startDay = parseLocalDay(e.date);
+                const today = new Date();
+                today.setHours(0, 0, 0, 0);
+                const isTodayOrActive = startDay ? today >= startDay : false;
+                return (
+                  <Link 
+                    key={e.id} 
+                    to={`/events?eventId=${e.id}`} 
+                    className="min-w-full flex-shrink-0 p-4 md:p-6 flex items-center justify-between hover:brightness-110 active:scale-[0.99] transition duration-200 cursor-pointer"
+                  >
+                    <div className="flex-1 min-w-0">
+                      <p className="text-[10px] md:text-sm font-black text-gold-950 uppercase tracking-widest mb-1 flex items-center gap-2">
+                         <CalendarIcon className="w-4 h-4 md:w-5 md:h-5 text-midnight-950" />
+                         {isTodayOrActive ? 'Happening Today / Active Event' : 'Upcoming Event Alert'}
+                      </p>
+                      <h3 className="text-xl md:text-2xl lg:text-3xl font-black text-midnight-950 truncate leading-tight drop-shadow-sm">{e.name}</h3>
+                      <p className="text-midnight-950/80 text-[10px] md:text-xs font-bold mt-1 max-w-sm xl:max-w-xl truncate">
+                         {e.date}{e.endDate && e.endDate !== e.date ? ` — ${e.endDate}` : ''} {e.time ? `• ${e.time}` : ''} {e.venue ? `• ${e.venue}` : ''}
+                      </p>
+                    </div>
+                    <div className="hidden md:flex ml-4 bg-midnight-950 px-4 py-2 rounded-xl border border-gold-400">
+                       <div className="text-center">
+                         <p className="text-[10px] font-black uppercase text-gold-400 tracking-wider">Target</p>
+                         <p className="text-lg font-black text-white">${e.expectedContribution?.toLocaleString(undefined, { minimumFractionDigits: 2 }) || '0.00'}</p>
+                       </div>
+                    </div>
+                  </Link>
+                );
+              })}
             </div>
             
-            {/* Carousel Pagination dots */}
+            {/* Carousel Navigation & Pagination dots */}
             {upcomingEventsList.length > 1 && (
-              <div className="absolute bottom-2 left-0 right-0 flex justify-center gap-1.5">
-                {upcomingEventsList.map((_, i) => (
-                  <button 
-                    key={i} 
-                    onClick={() => setActiveEventSlide(i)}
-                    className={`w-2 h-2 rounded-full transition-all ${i === activeEventSlide ? 'bg-midnight-950 scale-125' : 'bg-midnight-950/30'}`}
-                  />
-                ))}
-              </div>
+              <>
+                <button
+                  type="button"
+                  aria-label="Previous event"
+                  onClick={(ev) => {
+                    ev.preventDefault();
+                    setActiveEventSlide(prev => (prev - 1 + upcomingEventsList.length) % upcomingEventsList.length);
+                  }}
+                  className="hidden sm:flex absolute left-2 top-1/2 -translate-y-1/2 w-7 h-7 items-center justify-center rounded-full bg-midnight-950/25 hover:bg-midnight-950/50 text-midnight-950 hover:text-white transition"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  aria-label="Next event"
+                  onClick={(ev) => {
+                    ev.preventDefault();
+                    setActiveEventSlide(prev => (prev + 1) % upcomingEventsList.length);
+                  }}
+                  className="hidden sm:flex absolute right-2 top-1/2 -translate-y-1/2 w-7 h-7 items-center justify-center rounded-full bg-midnight-950/25 hover:bg-midnight-950/50 text-midnight-950 hover:text-white transition"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+                <div className="absolute bottom-2 left-0 right-0 flex justify-center gap-1.5">
+                  {upcomingEventsList.map((_, i) => (
+                    <button 
+                      key={i} 
+                      onClick={() => setActiveEventSlide(i)}
+                      className={`w-2 h-2 rounded-full transition-all ${i === safeEventSlide ? 'bg-midnight-950 scale-125' : 'bg-midnight-950/30'}`}
+                    />
+                  ))}
+                </div>
+              </>
             )}
           </div>
         )}
@@ -404,7 +445,7 @@ export function Dashboard() {
         </div>
       </div>
 
-      {(permissions.canWriteMembers || permissions.canWriteAccounting) && (
+      {(permissions.canWriteMembers || permissions.canWriteAccounting || permissions.canWriteEvents) && (
         <div className="fixed bottom-6 right-6 md:bottom-8 md:right-8 z-50 flex flex-col items-end gap-3">
           {fabOpen && (
             <div className="flex flex-col items-end gap-3 animate-in fade-in slide-in-from-bottom-5 duration-200">
@@ -424,8 +465,18 @@ export function Dashboard() {
                   className="flex items-center gap-2 bg-midnight-800 hover:bg-midnight-700 text-white px-4 py-2 rounded-xl shadow-xl border border-midnight-700 transition cursor-pointer"
                   onClick={() => setFabOpen(false)}
                 >
-                  <span className="text-[10px] md:text-xs font-bold uppercase tracking-wider">Record Offering</span>
+                  <span className="text-[10px] md:text-xs font-bold uppercase tracking-wider">Record Contribution/Transaction</span>
                   <FileText className="w-4 h-4 text-gold-400" />
+                </Link>
+              )}
+              {permissions.canWriteEvents && (
+                <Link
+                  to="/events?add=true"
+                  className="flex items-center gap-2 bg-midnight-800 hover:bg-midnight-700 text-white px-4 py-2 rounded-xl shadow-xl border border-midnight-700 transition cursor-pointer"
+                  onClick={() => setFabOpen(false)}
+                >
+                  <span className="text-[10px] md:text-xs font-bold uppercase tracking-wider">Add Event</span>
+                  <CalendarPlus className="w-4 h-4 text-emerald-400" />
                 </Link>
               )}
             </div>

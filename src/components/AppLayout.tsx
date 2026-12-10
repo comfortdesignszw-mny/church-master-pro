@@ -80,6 +80,7 @@ function AuthenticatedShell() {
   const membersList = useLiveQuery(() => db.members.toArray(), [tenant?.id]) || [];
   const eventsList = useLiveQuery(() => db.events.toArray(), [tenant?.id]) || [];
   const transactionsList = useLiveQuery(() => db.transactions.toArray(), [tenant?.id]) || [];
+  const eventsSignature = eventsList.map(e => `${e.id}:${e.date}:${e.time || ''}:${e.reminderSet !== false}`).join('|');
 
   // Reset and collapse dropdowns on click-away mousedown
   useEffect(() => {
@@ -172,43 +173,62 @@ function AuthenticatedShell() {
 
     const checkNotifications = async () => {
       const now = new Date();
+      const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+      const todayYmd = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+
       const allEvents = await db.events.toArray();
-      const upcomingEvents = allEvents.filter(e => {
-        if (!e.reminderSet || !e.date) return false;
-        const eventDate = new Date(`${e.date}T${e.time || '00:00'}`);
-        const diffMs = eventDate.getTime() - now.getTime();
-        const diffHours = diffMs / (1000 * 60 * 60);
+      for (const e of allEvents) {
+        if (!e.date || e.reminderSet === false) continue;
+        const parts = e.date.split('-').map(Number);
+        if (parts.length !== 3 || parts.some(isNaN)) continue;
 
-        const is24h = diffHours > 23 && diffHours <= 24;
-        const is1h = diffHours > 0 && diffHours <= 1;
+        const [ey, em, ed] = parts;
+        const eventMidnight = new Date(ey, em - 1, ed, 0, 0, 0, 0);
+        const daysUntil = Math.round((eventMidnight.getTime() - todayMidnight.getTime()) / (1000 * 60 * 60 * 24));
 
-        if (is24h) {
-          const key = `reminded_24h_${tenantPrefix}_${e.id}`;
-          if (!localStorage.getItem(key)) {
-            localStorage.setItem(key, 'true');
-            return true;
+        const timeParts = (e.time || '09:00').split(':').map(Number);
+        const eventDateTime = new Date(
+          ey,
+          em - 1,
+          ed,
+          !isNaN(timeParts[0]) ? timeParts[0] : 9,
+          !isNaN(timeParts[1]) ? timeParts[1] : 0,
+          0,
+          0
+        );
+        const diffHours = (eventDateTime.getTime() - now.getTime()) / (1000 * 60 * 60);
+
+        // 1st Alert: 24 hours (1 day) before the due event start date
+        if (daysUntil === 1 || (diffHours > 0 && diffHours <= 24 && daysUntil >= 1)) {
+          const key24h = `event_due_24h_${tenantPrefix}_${e.id}_${e.date}`;
+          if (!localStorage.getItem(key24h)) {
+            localStorage.setItem(key24h, 'true');
+            await dispatchPushNotification({
+              tenantId: tenant?.id,
+              title: 'Event Tomorrow (24h Alert)',
+              body: `${e.name} starts tomorrow (${e.date})${e.time ? ' at ' + e.time : ''}${e.venue ? ' • ' + e.venue : ''}.`,
+              category: 'event',
+              route: `/events?eventId=${e.id}`,
+              tag: `event-24h-${tenantPrefix}-${e.id}-${e.date}`
+            });
           }
         }
 
-        if (is1h) {
-          const key = `reminded_1h_${tenantPrefix}_${e.id}`;
-          if (!localStorage.getItem(key)) {
-            localStorage.setItem(key, 'true');
-            return true;
+        // 2nd Alert: On the event start date
+        if (daysUntil === 0 || e.date === todayYmd) {
+          const keyToday = `event_due_today_${tenantPrefix}_${e.id}_${e.date}`;
+          if (!localStorage.getItem(keyToday)) {
+            localStorage.setItem(keyToday, 'true');
+            await dispatchPushNotification({
+              tenantId: tenant?.id,
+              title: 'Event Starting Today',
+              body: `${e.name} is happening today${e.time ? ' at ' + e.time : ''}${e.venue ? ' • ' + e.venue : ''}!`,
+              category: 'event',
+              route: `/events?eventId=${e.id}`,
+              tag: `event-today-${tenantPrefix}-${e.id}-${e.date}`
+            });
           }
         }
-        return false;
-      });
-
-      for (const e of upcomingEvents) {
-        await dispatchPushNotification({
-          tenantId: tenant?.id,
-          title: 'Upcoming Event Reminder',
-          body: `${e.name} is starting ${e.time ? 'at ' + e.time : 'soon'}!`,
-          category: 'event',
-          route: `/events?eventId=${e.id}`,
-          tag: `event-rem-${tenantPrefix}-${e.id}-${now.toISOString().split('T')[0]}`
-        });
       }
 
       const allMembers = await db.members.toArray();
@@ -243,13 +263,13 @@ function AuthenticatedShell() {
     };
 
     const interval = setInterval(() => void checkNotifications(), 1000 * 60);
-    const initialTimer = setTimeout(() => void checkNotifications(), 5000);
+    const initialTimer = setTimeout(() => void checkNotifications(), 1200);
 
     return () => {
       clearInterval(interval);
       clearTimeout(initialTimer);
     };
-  }, [tenant?.id]);
+  }, [tenant?.id, eventsSignature]);
 
   // PWA Native App Install Banner Handlers
   const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
