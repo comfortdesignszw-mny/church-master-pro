@@ -12,8 +12,17 @@ import { Accounting } from "./pages/Accounting";
 import { Settings } from "./pages/Settings";
 import { BibleStudy } from "./pages/BibleStudy";
 import { AuthProvider } from "./lib/auth";
+import { StandaloneLegalPage } from "./components/LegalDocsModal";
 
 const router = createBrowserRouter([
+  {
+    path: "/terms",
+    element: <StandaloneLegalPage initialDoc="terms" />,
+  },
+  {
+    path: "/privacy",
+    element: <StandaloneLegalPage initialDoc="privacy" />,
+  },
   {
     path: "/",
     element: <AppLayout />,

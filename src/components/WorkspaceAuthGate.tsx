@@ -15,6 +15,7 @@ import {
   CheckCircle2,
   AlertCircle
 } from 'lucide-react';
+import { LegalDocsModal, type LegalDocType } from './LegalDocsModal';
 
 export function WorkspaceAuthGate() {
   const {
@@ -54,6 +55,7 @@ export function WorkspaceAuthGate() {
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [legalDoc, setLegalDoc] = useState<LegalDocType | null>(null);
 
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
@@ -322,7 +324,7 @@ export function WorkspaceAuthGate() {
                 <span>
                   Create an isolated cloud workspace for your church. You will become the initial{' '}
                   <strong className="text-gold-400">Church Admin</strong> and can create accounts for your Secretary,
-                  Accountant/Treasurer, and Members.
+                  Finance Secretary, Treasurer, and Members.
                 </span>
               </div>
 
@@ -514,12 +516,58 @@ export function WorkspaceAuthGate() {
               </button>
             </div>
           )}
+          {/* Legal Links inside card footer */}
+          <div className="pt-3 border-t border-midnight-800/70 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+            <span>By continuing, you agree to our church governance terms.</span>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setLegalDoc('terms')}
+                className="text-gold-400 hover:text-gold-300 hover:underline font-semibold transition cursor-pointer"
+              >
+                Terms of Use
+              </button>
+              <span className="text-slate-600">•</span>
+              <button
+                type="button"
+                onClick={() => setLegalDoc('privacy')}
+                className="text-gold-400 hover:text-gold-300 hover:underline font-semibold transition cursor-pointer"
+              >
+                Privacy Policy
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 
-      <p className="text-[10px] text-slate-600 mt-6">
-        Church Master Pro • Multi-Tenant Cloud & Offline PWA Architecture
-      </p>
+      <div className="mt-6 flex flex-col items-center gap-2 text-center">
+        <p className="text-[10px] text-slate-500">
+          Church Master Pro • Multi-Tenant Cloud &amp; Offline PWA Architecture
+        </p>
+        <div className="flex items-center gap-3 text-[11px]">
+          <button
+            type="button"
+            onClick={() => setLegalDoc('terms')}
+            className="text-slate-400 hover:text-gold-400 hover:underline transition cursor-pointer"
+          >
+            Terms of Use
+          </button>
+          <span className="text-slate-700">|</span>
+          <button
+            type="button"
+            onClick={() => setLegalDoc('privacy')}
+            className="text-slate-400 hover:text-gold-400 hover:underline transition cursor-pointer"
+          >
+            Privacy Policy
+          </button>
+        </div>
+      </div>
+
+      <LegalDocsModal
+        docType={legalDoc}
+        onClose={() => setLegalDoc(null)}
+        onSwitchDoc={setLegalDoc}
+      />
     </div>
   );
 }

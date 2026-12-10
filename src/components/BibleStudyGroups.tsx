@@ -2,11 +2,13 @@ import React, { useState, useEffect } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db, type StudyTopic, type ReadingGroupProgress } from "@/db";
 import { 
-  Users, BookOpen, Plus, Search, Tag, Check, Trash2, 
-  BookMarked, Sparkles, CheckSquare, Square, Calendar
+  Users, BookOpen, Plus, Search, Tag, Trash2, 
+  BookMarked, Sparkles, CheckSquare, Square, Calendar, Lock
 } from "lucide-react";
+import { useAuth } from "@/lib/auth";
 
 export function BibleStudyGroups() {
+  const { permissions } = useAuth();
   const topics = useLiveQuery(() => db.study_topics.toArray()) || [];
   const progressions = useLiveQuery(() => db.reading_progress.toArray()) || [];
 
@@ -116,6 +118,7 @@ export function BibleStudyGroups() {
   // Submit study topic
   const handleSaveTopic = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!permissions.canWriteBibleStudy) return;
     if (!topicForm.title.trim()) {
       alert("Please provide a valid topic title.");
       return;
@@ -148,6 +151,7 @@ export function BibleStudyGroups() {
   // Submit reading group
   const handleSaveGroup = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!permissions.canWriteBibleStudy) return;
     if (!groupForm.groupName.trim() || !groupForm.topicId) {
       alert("Please specify a group description name and select an active topic.");
       return;
@@ -172,7 +176,7 @@ export function BibleStudyGroups() {
 
   // Checkbox checkbox selector for complete verses
   const handleToggleVerseProgress = async (prog: ReadingGroupProgress, verse: string, topicVerses: string[]) => {
-    if (!prog.id) return;
+    if (!permissions.canWriteBibleStudy || !prog.id) return;
 
     let updatedCompleted = [...prog.completedVerses];
     if (updatedCompleted.includes(verse)) {
@@ -192,14 +196,14 @@ export function BibleStudyGroups() {
   };
 
   const handleDeleteTopic = async (id?: number) => {
-    if (!id) return;
+    if (!permissions.canWriteBibleStudy || !id) return;
     if (confirm("Are you sure you want to delete this study topic? Any group progress tracking it will remain but without active verse references.")) {
       await db.study_topics.delete(id);
     }
   };
 
   const handleDeleteGroupProgress = async (id?: number) => {
-    if (!id) return;
+    if (!permissions.canWriteBibleStudy || !id) return;
     if (confirm("Are you sure you want to delete this group reading tracker?")) {
       await db.reading_progress.delete(id);
     }
@@ -263,20 +267,26 @@ export function BibleStudyGroups() {
             </div>
 
             {/* Create Topic Button */}
-            <button
-              onClick={() => {
-                setShowTopicForm(!showTopicForm);
-                setShowGroupForm(false);
-              }}
-              className="w-full sm:w-auto inline-flex justify-center items-center gap-2 bg-gradient-to-r from-gold-500 to-gold-600 hover:from-gold-400 hover:to-gold-500 text-midnight-950 px-4 py-2 rounded-lg font-bold text-xs uppercase tracking-wider transition shadow-md shrink-0"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Create Study Topic</span>
-            </button>
+            {permissions.canWriteBibleStudy ? (
+              <button
+                onClick={() => {
+                  setShowTopicForm(!showTopicForm);
+                  setShowGroupForm(false);
+                }}
+                className="w-full sm:w-auto inline-flex justify-center items-center gap-2 bg-gradient-to-r from-gold-500 to-gold-600 hover:from-gold-400 hover:to-gold-500 text-midnight-950 px-4 py-2 rounded-lg font-bold text-xs uppercase tracking-wider transition shadow-md shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Create Study Topic</span>
+              </button>
+            ) : (
+              <span className="text-[10px] bg-slate-800 border border-slate-700 text-slate-400 px-2.5 py-1 rounded-full font-bold inline-flex items-center gap-1">
+                <Lock className="w-3 h-3" /> Read-Only
+              </span>
+            )}
           </div>
 
           {/* Form Overlay */}
-          {showTopicForm && (
+          {showTopicForm && permissions.canWriteBibleStudy && (
             <div className="bg-midnight-900 border border-gold-500/30 rounded-xl p-5 md:p-6 animate-in slide-in-from-top-3 duration-200 neon-glow">
               <h3 className="text-sm font-black uppercase text-gold-500 tracking-wider mb-4 flex items-center gap-2">
                 <Sparkles className="w-4 h-4" />
@@ -417,13 +427,15 @@ export function BibleStudyGroups() {
                         <Tag className="w-3 h-3 text-gold-500" />
                         {topic.category}
                       </span>
-                      <button
-                        onClick={() => handleDeleteTopic(topic.id)}
-                        className="text-red-500 hover:text-red-400 p-1.5 hover:bg-red-500/10 rounded transition-colors"
-                        title="Delete Topic"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {permissions.canWriteBibleStudy && (
+                        <button
+                          onClick={() => handleDeleteTopic(topic.id)}
+                          className="text-red-500 hover:text-red-400 p-1.5 hover:bg-red-500/10 rounded transition-colors"
+                          title="Delete Topic"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
 
                     <div>
@@ -470,24 +482,26 @@ export function BibleStudyGroups() {
             </div>
 
             {/* Create Tracker Button */}
-            <button
-              onClick={() => {
-                if (topics.length === 0) {
-                  alert("You must define at least one Study Topic before you can track reading group achievements.");
-                  return;
-                }
-                setShowGroupForm(!showGroupForm);
-                setShowTopicForm(false);
-              }}
-              className="w-full sm:w-auto inline-flex justify-center items-center gap-2 bg-gradient-to-r from-gold-500 to-gold-600 hover:from-gold-400 hover:to-gold-500 text-midnight-950 px-4 py-2 rounded-lg font-bold text-xs uppercase tracking-wider transition shadow-md shrink-0"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>Track New Fellowship Group</span>
-            </button>
+            {permissions.canWriteBibleStudy && (
+              <button
+                onClick={() => {
+                  if (topics.length === 0) {
+                    alert("You must define at least one Study Topic before you can track reading group achievements.");
+                    return;
+                  }
+                  setShowGroupForm(!showGroupForm);
+                  setShowTopicForm(false);
+                }}
+                className="w-full sm:w-auto inline-flex justify-center items-center gap-2 bg-gradient-to-r from-gold-500 to-gold-600 hover:from-gold-400 hover:to-gold-500 text-midnight-950 px-4 py-2 rounded-lg font-bold text-xs uppercase tracking-wider transition shadow-md shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Track New Fellowship Group</span>
+              </button>
+            )}
           </div>
 
           {/* Form Overlay */}
-          {showGroupForm && (
+          {showGroupForm && permissions.canWriteBibleStudy && (
             <div className="bg-midnight-900 border border-gold-500/30 rounded-xl p-5 md:p-6 animate-in slide-in-from-top-3 duration-200 neon-glow">
               <h3 className="text-sm font-black uppercase text-gold-500 tracking-wider mb-4 flex items-center gap-2">
                 <Users className="w-4 h-4 text-gold-450" />
@@ -611,13 +625,15 @@ export function BibleStudyGroups() {
                         </div>
 
                         {/* Action delete */}
-                        <button
-                          onClick={() => handleDeleteGroupProgress(prog.id)}
-                          className="p-2 border border-midnight-800 hover:border-red-500/30 text-slate-500 hover:text-red-400 hover:bg-red-500/5 rounded-lg transition-colors"
-                          title="Delete achievement tracker"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        {permissions.canWriteBibleStudy && (
+                          <button
+                            onClick={() => handleDeleteGroupProgress(prog.id)}
+                            className="p-2 border border-midnight-800 hover:border-red-500/30 text-slate-500 hover:text-red-400 hover:bg-red-500/5 rounded-lg transition-colors"
+                            title="Delete achievement tracker"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -636,8 +652,11 @@ export function BibleStudyGroups() {
                               <button
                                 key={idx}
                                 type="button"
+                                disabled={!permissions.canWriteBibleStudy}
                                 onClick={() => handleToggleVerseProgress(prog, vStr, topicVerses)}
-                                className={`flex items-center gap-3 p-3 rounded-lg border text-left transition select-none cursor-pointer ${
+                                className={`flex items-center gap-3 p-3 rounded-lg border text-left transition select-none ${
+                                  permissions.canWriteBibleStudy ? 'cursor-pointer' : 'cursor-default opacity-90'
+                                } ${
                                   isChecked 
                                     ? "bg-emerald-950/20 border-emerald-500/20 text-emerald-300" 
                                     : "bg-midnight-950/30 border-midnight-850 text-slate-400 hover:bg-midnight-800/20 hover:text-slate-200"

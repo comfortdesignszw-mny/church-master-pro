@@ -17,6 +17,7 @@ export function Settings() {
     permissions,
     isLocalSandbox,
     getAuthToken,
+    changeMyPin,
     updateActiveUserProfile,
     updateActiveTenantProfile,
     syncNow
@@ -67,6 +68,12 @@ export function Settings() {
   const [restoreError, setRestoreError] = useState("");
   const [restoreSuccess, setRestoreSuccess] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Self-service PIN Change
+  const [currentPinInput, setCurrentPinInput] = useState("");
+  const [newPinInput, setNewPinInput] = useState("");
+  const [confirmNewPinInput, setConfirmNewPinInput] = useState("");
+  const [changingPin, setChangingPin] = useState(false);
 
   useEffect(() => {
     const stamp = churchSettings
@@ -448,9 +455,11 @@ export function Settings() {
         }
         const res = await fetch('/api/tenant/wipe', {
           method: 'POST',
+          credentials: 'include',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`
+            'X-Requested-With': 'XMLHttpRequest',
+            ...(token ? { Authorization: `Bearer ${token}` } : {})
           }
         });
         if (!res.ok) {
@@ -730,23 +739,116 @@ export function Settings() {
                   </p>
                   <div className="flex flex-wrap gap-1.5 pt-2">
                     <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${permissions.canWriteMembers ? 'bg-emerald-950/50 border-emerald-500/20 text-emerald-400' : 'bg-midnight-900 border-midnight-800 text-slate-500'}`}>
-                      Members: {permissions.canWriteMembers ? 'Read & Write' : 'Read-Only'}
+                      Members Register: {permissions.canWriteMembers ? 'Full CRUD' : 'Read-Only'}
+                    </span>
+                    <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${permissions.canWriteMemberAnalysis ? 'bg-emerald-950/50 border-emerald-500/20 text-emerald-400' : 'bg-midnight-900 border-midnight-800 text-slate-500'}`}>
+                      Contribution Analysis: {permissions.canWriteMemberAnalysis ? 'Full Access' : 'Read-Only'}
                     </span>
                     <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${permissions.canWriteEvents ? 'bg-emerald-950/50 border-emerald-500/20 text-emerald-400' : 'bg-midnight-900 border-midnight-800 text-slate-500'}`}>
-                      Events: {permissions.canWriteEvents ? 'Read & Write' : 'Read-Only'}
+                      Events &amp; Targets: {permissions.canWriteEvents ? 'Full CRUD' : 'Read-Only'}
                     </span>
                     <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${permissions.canWriteAccounting ? 'bg-emerald-950/50 border-emerald-500/20 text-emerald-400' : 'bg-midnight-900 border-midnight-800 text-slate-500'}`}>
-                      Accounting: {permissions.canWriteAccounting ? 'Read & Write' : 'Read-Only'}
+                      Accounting: {permissions.canWriteAccounting ? 'Full Access' : 'Read-Only'}
                     </span>
                     <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${permissions.canWriteBibleStudy ? 'bg-emerald-950/50 border-emerald-500/20 text-emerald-400' : 'bg-midnight-900 border-midnight-800 text-slate-500'}`}>
-                      Bible Study: {permissions.canWriteBibleStudy ? 'Read & Write' : 'Read-Only'}
+                      Bible Study: {permissions.canWriteBibleStudy ? 'Full CRUD' : 'Read-Only'}
                     </span>
                     <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${permissions.canManageUsers ? 'bg-gold-500/15 border-gold-500/30 text-gold-400' : 'bg-midnight-900 border-midnight-800 text-slate-500'}`}>
-                      User Accounts: {permissions.canManageUsers ? 'Full Admin' : 'No Access'}
+                      User Accounts: {permissions.canManageUsers ? (user?.role === 'admin' ? 'Full Admin' : 'Assign Non-Admin') : 'Restricted'}
                     </span>
                   </div>
                 </div>
               </div>
+
+              {!isLocalSandbox && (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    if (!/^\d{4}$/.test(newPinInput)) {
+                      showNotice('error', 'New PIN must be exactly 4 numeric digits.');
+                      return;
+                    }
+                    if (newPinInput !== confirmNewPinInput) {
+                      showNotice('error', 'New PIN confirmation does not match.');
+                      return;
+                    }
+                    setChangingPin(true);
+                    try {
+                      const res = await changeMyPin({
+                        action: 'change',
+                        currentPin: currentPinInput,
+                        newPin: newPinInput
+                      });
+                      if (!res.ok) {
+                        showNotice('error', res.error || 'Failed to change PIN.');
+                        return;
+                      }
+                      setCurrentPinInput('');
+                      setNewPinInput('');
+                      setConfirmNewPinInput('');
+                      showNotice('success', 'Your personal 4-digit PIN has been updated securely!');
+                    } finally {
+                      setChangingPin(false);
+                    }
+                  }}
+                  className="bg-midnight-950 border border-midnight-800 rounded-xl p-4 space-y-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-xs font-bold text-slate-200 uppercase tracking-wider">Change My 4-Digit PIN</h4>
+                    <span className="text-[10px] text-slate-500">Synced with cloud account</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Current PIN *</label>
+                      <input
+                        required
+                        type="password"
+                        inputMode="numeric"
+                        maxLength={4}
+                        value={currentPinInput}
+                        onChange={(e) => setCurrentPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                        placeholder="••••"
+                        className="w-full bg-midnight-900 border border-midnight-700 rounded-md px-3 py-2 text-xs text-center font-black tracking-[0.4em] text-slate-200 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">New Secret PIN *</label>
+                      <input
+                        required
+                        type="password"
+                        inputMode="numeric"
+                        maxLength={4}
+                        value={newPinInput}
+                        onChange={(e) => setNewPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                        placeholder="••••"
+                        className="w-full bg-midnight-900 border border-midnight-700 rounded-md px-3 py-2 text-xs text-center font-black tracking-[0.4em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Confirm New PIN *</label>
+                      <input
+                        required
+                        type="password"
+                        inputMode="numeric"
+                        maxLength={4}
+                        value={confirmNewPinInput}
+                        onChange={(e) => setConfirmNewPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                        placeholder="••••"
+                        className="w-full bg-midnight-900 border border-midnight-700 rounded-md px-3 py-2 text-xs text-center font-black tracking-[0.4em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={changingPin}
+                      className="px-4 py-2 bg-gold-500 hover:bg-gold-600 text-midnight-950 font-bold text-xs rounded-lg transition disabled:opacity-50 cursor-pointer"
+                    >
+                      {changingPin ? 'Updating...' : 'Update My PIN'}
+                    </button>
+                  </div>
+                </form>
+              )}
             </div>
           </div>
 

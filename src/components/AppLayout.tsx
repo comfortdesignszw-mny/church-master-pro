@@ -2,6 +2,8 @@ import { useState, useEffect, useRef } from "react";
 import { Outlet, useNavigate } from "react-router-dom";
 import { Sidebar } from "./Sidebar";
 import { WorkspaceAuthGate } from "./WorkspaceAuthGate";
+import { FirstLoginPinModal } from "./FirstLoginPinModal";
+import { LegalDocsModal, type LegalDocType } from "./LegalDocsModal";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db } from "@/db";
 import { useAuth } from "@/lib/auth";
@@ -60,6 +62,7 @@ function AuthenticatedShell() {
   );
   const settingsChurch = useLiveQuery(() => db.settings_church.toCollection().last(), [tenant?.id]);
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+  const [legalDoc, setLegalDoc] = useState<LegalDocType | null>(null);
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     return (localStorage.getItem('cm_theme') as 'dark' | 'light') || 'dark';
   });
@@ -666,9 +669,26 @@ function AuthenticatedShell() {
             <Outlet />
           </div>
 
-          {/* Integrated Universal Copyright and Comfort Designs branding Footer */}
-          <footer className="mt-16 pt-8 pb-3 border-t border-midnight-800 text-center space-y-2 shrink-0">
+          {/* Integrated Universal Copyright, Legal Docs, and Comfort Designs branding Footer */}
+          <footer className="mt-16 pt-8 pb-3 border-t border-midnight-800 text-center space-y-2.5 shrink-0">
             <p className="text-slate-500 text-xs font-bold tracking-wide uppercase">© 2026 Church Master Pro. All Rights Reserved.</p>
+            <div className="flex items-center justify-center gap-3 text-xs">
+              <button
+                type="button"
+                onClick={() => setLegalDoc('terms')}
+                className="text-slate-400 hover:text-gold-400 hover:underline font-semibold transition cursor-pointer"
+              >
+                Terms of Use
+              </button>
+              <span className="text-slate-700">•</span>
+              <button
+                type="button"
+                onClick={() => setLegalDoc('privacy')}
+                className="text-slate-400 hover:text-gold-400 hover:underline font-semibold transition cursor-pointer"
+              >
+                Privacy Policy
+              </button>
+            </div>
             <p className="text-slate-400 text-xs font-semibold">
               Designed with ❤️ by{" "}
               <a
@@ -975,6 +995,16 @@ function AuthenticatedShell() {
           </div>
         </div>
       )}
+
+      {/* First-Login Secret PIN Replacement Prompt (for Admin/Secretary provisioned accounts) */}
+      <FirstLoginPinModal />
+
+      {/* Terms of Use & Privacy Policy Modal */}
+      <LegalDocsModal
+        docType={legalDoc}
+        onClose={() => setLegalDoc(null)}
+        onSwitchDoc={setLegalDoc}
+      />
     </div>
   );
 }

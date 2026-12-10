@@ -1,0 +1,157 @@
+import React, { useState } from 'react';
+import { useAuth } from '@/lib/auth';
+import { KeyRound, ShieldAlert, CheckCircle2, AlertTriangle, Lock } from 'lucide-react';
+
+export function FirstLoginPinModal() {
+  const { user, tenant, isLocalSandbox, changeMyPin } = useAuth();
+  const [newPin, setNewPin] = useState('');
+  const [confirmPin, setConfirmPin] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
+
+  if (!user || !tenant || isLocalSandbox || !user.mustChangePin) {
+    return null;
+  }
+
+  const handleSaveSecretPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+
+    if (!/^\d{4}$/.test(newPin)) {
+      setErrorMsg('Please enter a valid 4-digit numeric PIN.');
+      return;
+    }
+    if (newPin !== confirmPin) {
+      setErrorMsg('PIN confirmation does not match.');
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const res = await changeMyPin({ action: 'change', newPin });
+      if (!res.ok) {
+        setErrorMsg(res.error || 'Could not update your PIN.');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleKeepAdminPin = async () => {
+    setErrorMsg('');
+    setSubmitting(true);
+    try {
+      const res = await changeMyPin({ action: 'keep' });
+      if (!res.ok) {
+        setErrorMsg(res.error || 'Could not confirm keeping the current PIN.');
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="first-login-pin-title"
+      className="fixed inset-0 z-[350] bg-midnight-950/85 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-200"
+    >
+      <div className="w-full max-w-md bg-midnight-900 border border-gold-500/35 rounded-2xl shadow-[0_25px_75px_rgba(0,0,0,0.85)] overflow-hidden">
+        <div className="px-6 py-5 border-b border-midnight-800 bg-midnight-950/70 flex items-center gap-3.5">
+          <div className="w-10 h-10 rounded-xl bg-gold-500/15 border border-gold-500/30 flex items-center justify-center shrink-0">
+            <KeyRound className="w-5 h-5 text-gold-400" />
+          </div>
+          <div>
+            <h3 id="first-login-pin-title" className="text-sm md:text-base font-bold text-white">
+              Set Your Personal Secret PIN
+            </h3>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              First sign-in security check for <span className="text-gold-400 font-semibold">@{user.username}</span>
+            </p>
+          </div>
+        </div>
+
+        <form onSubmit={handleSaveSecretPin} className="p-6 space-y-4">
+          <p className="text-xs text-slate-300 leading-relaxed">
+            Your account was provisioned with an admin-provided PIN. Create your own private 4-digit PIN that only you
+            know, or choose to keep the admin-provided PIN.
+          </p>
+
+          {errorMsg && (
+            <div className="bg-rose-950/50 border border-rose-500/30 text-rose-300 px-3.5 py-2.5 rounded-xl text-xs font-semibold flex items-start gap-2">
+              <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              <span>{errorMsg}</span>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+            <div>
+              <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
+                New Secret 4-Digit PIN *
+              </label>
+              <div className="relative">
+                <Lock className="w-3.5 h-3.5 text-gold-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  required
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={4}
+                  value={newPin}
+                  onChange={(e) => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                  placeholder="••••"
+                  className="w-full bg-midnight-950 border border-midnight-700 rounded-lg pl-8 pr-3 py-2.5 text-sm text-center font-black tracking-[0.4em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
+                Confirm New PIN *
+              </label>
+              <div className="relative">
+                <Lock className="w-3.5 h-3.5 text-gold-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  required
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={4}
+                  value={confirmPin}
+                  onChange={(e) => setConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                  placeholder="••••"
+                  className="w-full bg-midnight-950 border border-midnight-700 rounded-lg pl-8 pr-3 py-2.5 text-sm text-center font-black tracking-[0.4em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                />
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            disabled={submitting}
+            className="w-full bg-gradient-to-r from-gold-500 to-gold-600 hover:from-gold-400 hover:to-gold-500 disabled:opacity-50 text-midnight-950 font-black py-2.5 rounded-xl text-xs uppercase tracking-wider transition shadow-lg flex items-center justify-center gap-2 cursor-pointer"
+          >
+            <CheckCircle2 className="w-4 h-4" />
+            <span>{submitting ? 'Updating PIN...' : 'Change to My Secret PIN'}</span>
+          </button>
+
+          <div className="pt-3 border-t border-midnight-800 space-y-2.5">
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={handleKeepAdminPin}
+              className="w-full py-2 px-3 rounded-xl bg-midnight-950 hover:bg-midnight-800 border border-midnight-700 text-slate-300 hover:text-amber-300 text-xs font-semibold transition cursor-pointer disabled:opacity-50"
+            >
+              Keep Admin-Provided PIN (Less Safe)
+            </button>
+            <p className="text-[10px] text-amber-400/80 flex items-start gap-1.5 leading-snug">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>
+                If kept, your login PIN defaults to the admin-provided PIN. You can still update it anytime in Settings.
+              </span>
+            </p>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}

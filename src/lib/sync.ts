@@ -32,12 +32,13 @@ interface PullResponse {
     tenantId: string;
     fullName: string;
     username: string;
-    role: 'admin' | 'secretary' | 'accountant' | 'standard';
+    role: 'admin' | 'secretary' | 'finance_secretary' | 'accountant' | 'standard';
     profileImage?: string;
     phone?: string;
     email?: string;
     position?: string;
     isActive: boolean;
+    mustChangePin?: boolean;
     createdAt: string;
   };
   data: {
@@ -107,9 +108,11 @@ export async function runCloudSync(options: {
           if (batch.length === 0) return;
           const pushRes = await fetch('/api/sync/push', {
             method: 'POST',
+            credentials: 'include',
             headers: {
               'Content-Type': 'application/json',
-              Authorization: `Bearer ${token}`
+              'X-Requested-With': 'XMLHttpRequest',
+              ...(token ? { Authorization: `Bearer ${token}` } : {})
             },
             body: JSON.stringify({
               changes: batch.map(item => ({
@@ -160,9 +163,8 @@ export async function runCloudSync(options: {
         : '/api/sync/pull';
 
       const pullRes = await fetch(pullUrl, {
-        headers: {
-          Authorization: `Bearer ${token}`
-        }
+        credentials: 'include',
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
       });
 
       if (!pullRes.ok) {

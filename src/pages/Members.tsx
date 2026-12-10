@@ -46,6 +46,25 @@ export function Members() {
     address: ""
   });
 
+  // Quick Member Contribution & Event Target modal states (for Admin & Finance Secretary)
+  const [showContributionModal, setShowContributionModal] = useState(false);
+  const [contribForm, setContribForm] = useState<{
+    memberId: string;
+    eventId: string;
+    customCategory: string;
+    amount: string;
+    date: string;
+    notes: string;
+  }>({
+    memberId: "",
+    eventId: "",
+    customCategory: "Tithes",
+    amount: "",
+    date: new Date().toISOString().split("T")[0],
+    notes: ""
+  });
+  const [editingTargetCol, setEditingTargetCol] = useState<{ eventId: number; name: string; target: string } | null>(null);
+
   useEffect(() => {
     if (searchParams.get('add') === 'true') {
       if (permissions.canWriteMembers) {
@@ -245,6 +264,68 @@ export function Members() {
     setForm({ fullName: "", position: "", gender: "Male", group: "Adult", phone: "", email: "", address: "", dob: "" });
     setEditingMember(null);
     setShowAddForm(false);
+  };
+
+  const handleSaveAnalysisContribution = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!permissions.canWriteMemberAnalysis || !permissions.canWriteAccounting) return;
+
+    const memberObj = membersData.find(m => String(m.id) === contribForm.memberId);
+    const amountNum = Number(contribForm.amount);
+    if (!memberObj?.id || !Number.isFinite(amountNum) || amountNum <= 0) {
+      showToast("Please select a member and enter a valid positive contribution amount.");
+      return;
+    }
+
+    const matchedEvent = contribForm.eventId
+      ? activeEvents.find(ev => String(ev.id) === contribForm.eventId)
+      : undefined;
+    const finalCategory = matchedEvent
+      ? `${matchedEvent.name} Contribution`
+      : (contribForm.customCategory.trim() || "Tithes");
+
+    try {
+      await db.transactions.add({
+        type: 'income',
+        amount: amountNum,
+        date: contribForm.date || new Date().toISOString().split('T')[0],
+        category: finalCategory,
+        memberId: memberObj.id,
+        eventId: matchedEvent?.id,
+        notes: contribForm.notes.trim() || `Recorded for ${memberObj.fullName}`
+      });
+      setShowContributionModal(false);
+      setContribForm({
+        memberId: "",
+        eventId: "",
+        customCategory: "Tithes",
+        amount: "",
+        date: new Date().toISOString().split("T")[0],
+        notes: ""
+      });
+      showToast(`Recorded $${amountNum.toFixed(2)} contribution for ${memberObj.fullName}.`);
+    } catch (err) {
+      console.error(err);
+      showToast("Failed to record member contribution.");
+    }
+  };
+
+  const handleSaveEventTarget = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingTargetCol || !permissions.canWriteEvents || !permissions.canWriteMemberAnalysis) return;
+    const numericTarget = Number(editingTargetCol.target);
+    if (!Number.isFinite(numericTarget) || numericTarget < 0) {
+      showToast("Enter a valid non-negative target amount.");
+      return;
+    }
+    try {
+      await db.events.update(editingTargetCol.eventId, { expectedContribution: numericTarget });
+      showToast(`Updated contribution target for ${editingTargetCol.name} to $${numericTarget.toLocaleString()}.`);
+      setEditingTargetCol(null);
+    } catch (err) {
+      console.error(err);
+      showToast("Failed to update event contribution target.");
+    }
   };
 
   // --- Dynamic Contribution Categories for matrix ---
@@ -740,7 +821,18 @@ export function Members() {
       <div className="bg-midnight-900 border border-midnight-800 rounded-xl overflow-hidden neon-glow mt-6 md:mt-8">
         <div className="px-4 md:px-6 py-4 md:py-5 border-b border-midnight-800 flex flex-col md:flex-row justify-between items-start md:items-center bg-midnight-950/20 gap-4">
           <div>
-            <h3 className="text-base md:text-lg font-bold text-white">Member Contribution Analysis</h3>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h3 className="text-base md:text-lg font-bold text-white">Member Contribution Analysis</h3>
+              {!permissions.canWriteMemberAnalysis ? (
+                <span className="text-[10px] bg-slate-800 border border-slate-700 text-slate-400 px-2 py-0.5 rounded-full font-bold inline-flex items-center gap-1">
+                  <Lock className="w-2.5 h-2.5" /> Read-Only
+                </span>
+              ) : !permissions.canWriteMembers ? (
+                <span className="text-[10px] bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 px-2 py-0.5 rounded-full font-bold">
+                  Finance Secretary • Full Access
+                </span>
+              ) : null}
+            </div>
             <p className="text-[10px] md:text-xs text-slate-400 mt-1">
               Matrix tracker for active &amp; upcoming events and church categories.
             </p>
@@ -756,7 +848,24 @@ export function Members() {
               </Link>
             )}
           </div>
-          <div className="flex items-center gap-2 w-full md:w-auto">
+          <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
+            {permissions.canWriteMemberAnalysis && permissions.canWriteAccounting && membersData.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setContribForm(prev => ({
+                    ...prev,
+                    memberId: prev.memberId || String(membersData[0]?.id || ""),
+                    eventId: activeEvents[0]?.id ? String(activeEvents[0].id) : ""
+                  }));
+                  setShowContributionModal(true);
+                }}
+                className="flex-1 md:flex-none justify-center inline-flex items-center gap-1.5 bg-gold-500 hover:bg-gold-600 text-midnight-950 px-3 py-2 md:py-1.5 rounded-md text-xs font-bold transition shadow-sm cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">Record Contribution</span>
+              </button>
+            )}
             <button 
               disabled={members.length === 0}
               onClick={generateAnalysisPDF}
@@ -775,6 +884,33 @@ export function Members() {
             </button>
           </div>
         </div>
+
+        {/* Inline Target Editor Bar when active */}
+        {editingTargetCol && permissions.canWriteEvents && permissions.canWriteMemberAnalysis && (
+          <form onSubmit={handleSaveEventTarget} className="px-4 md:px-6 py-3 bg-gold-500/10 border-b border-gold-500/25 flex flex-wrap items-center justify-between gap-3">
+            <span className="text-xs font-bold text-gold-300">
+              Update Contribution Target for <span className="text-white">{editingTargetCol.name}</span>:
+            </span>
+            <div className="flex items-center gap-2">
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                required
+                value={editingTargetCol.target}
+                onChange={(e) => setEditingTargetCol({ ...editingTargetCol, target: e.target.value })}
+                className="w-32 bg-midnight-950 border border-midnight-700 rounded px-2.5 py-1 text-xs text-white focus:outline-none focus:ring-1 focus:ring-gold-500"
+              />
+              <button type="submit" className="bg-gold-500 hover:bg-gold-600 text-midnight-950 px-3 py-1 rounded text-xs font-bold cursor-pointer">
+                Save Target
+              </button>
+              <button type="button" onClick={() => setEditingTargetCol(null)} className="text-xs text-slate-400 hover:text-white px-2 py-1 cursor-pointer">
+                Cancel
+              </button>
+            </div>
+          </form>
+        )}
+
         <div className="overflow-x-auto custom-scrollbar">
           {analysisColumns.length === 0 ? (
             <div className="px-4 md:px-6 py-8 md:py-10 text-center text-slate-500 text-xs md:text-sm font-semibold space-y-2">
@@ -801,8 +937,25 @@ export function Members() {
                   {analysisColumns.map(col => (
                     <th key={col.key} className="px-3 py-2 md:px-6 md:py-4 border-b border-midnight-800 text-center min-w-[100px] md:min-w-[130px]">
                       <span className="block text-slate-200 font-bold max-w-[100px] md:max-w-[150px] truncate mx-auto" title={col.name}>{col.name}</span>
-                      {col.target ? (
-                        <span className="block text-[8px] md:text-[9px] text-gold-500/80 normal-case font-bold mt-0.5">Target: ${col.target.toLocaleString()}</span>
+                      {col.eventId != null ? (
+                        permissions.canWriteEvents && permissions.canWriteMemberAnalysis ? (
+                          <button
+                            type="button"
+                            onClick={() => setEditingTargetCol({
+                              eventId: col.eventId!,
+                              name: col.name,
+                              target: String(col.target || 0)
+                            })}
+                            className="inline-flex items-center gap-1 text-[8px] md:text-[9px] text-gold-400 hover:text-gold-300 normal-case font-bold mt-0.5 underline decoration-dotted cursor-pointer"
+                            title="Click to edit event contribution target"
+                          >
+                            {col.target ? `Target: $${col.target.toLocaleString()}` : 'Set Target'}
+                          </button>
+                        ) : col.target ? (
+                          <span className="block text-[8px] md:text-[9px] text-gold-500/80 normal-case font-bold mt-0.5">Target: ${col.target.toLocaleString()}</span>
+                        ) : (
+                          <span className="block text-[8px] md:text-[9px] text-slate-600 normal-case font-normal mt-0.5">Event Fund</span>
+                        )
                       ) : (
                         <span className="block text-[8px] md:text-[9px] text-slate-600 normal-case font-normal mt-0.5">Custom Fund</span>
                       )}
@@ -891,6 +1044,116 @@ export function Members() {
           )}
         </div>
       </div>
+
+      {/* Record Contribution Modal inside Member Contribution Analysis */}
+      {showContributionModal && permissions.canWriteMemberAnalysis && permissions.canWriteAccounting && (
+        <div className="fixed inset-0 z-[320] bg-midnight-950/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-midnight-900 border border-midnight-700 rounded-2xl shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-midnight-800 bg-midnight-950/80 flex items-center justify-between">
+              <h4 className="text-sm font-bold text-white">Record Member Contribution</h4>
+              <button
+                type="button"
+                onClick={() => setShowContributionModal(false)}
+                className="text-xs text-slate-400 hover:text-white cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+            <form onSubmit={handleSaveAnalysisContribution} className="p-5 space-y-3.5">
+              <div>
+                <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">Member *</label>
+                <select
+                  required
+                  value={contribForm.memberId}
+                  onChange={(e) => setContribForm({ ...contribForm, memberId: e.target.value })}
+                  className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                >
+                  <option value="">-- Select Member --</option>
+                  {membersData.map(m => (
+                    <option key={m.id} value={String(m.id)}>{m.fullName} ({m.position || 'Member'})</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">Event / Fund *</label>
+                <select
+                  value={contribForm.eventId}
+                  onChange={(e) => setContribForm({ ...contribForm, eventId: e.target.value })}
+                  className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                >
+                  <option value="">General Fund / Custom Category</option>
+                  {activeEvents.map(ev => (
+                    <option key={ev.id} value={String(ev.id)}>{ev.name} ({ev.date})</option>
+                  ))}
+                </select>
+              </div>
+              {!contribForm.eventId && (
+                <div>
+                  <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">Category *</label>
+                  <input
+                    required
+                    type="text"
+                    value={contribForm.customCategory}
+                    onChange={(e) => setContribForm({ ...contribForm, customCategory: e.target.value })}
+                    placeholder="e.g. Tithes, Charity Contributions"
+                    className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                  />
+                </div>
+              )}
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">Amount ($) *</label>
+                  <input
+                    required
+                    type="number"
+                    min="0.01"
+                    step="0.01"
+                    value={contribForm.amount}
+                    onChange={(e) => setContribForm({ ...contribForm, amount: e.target.value })}
+                    placeholder="0.00"
+                    className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">Date *</label>
+                  <input
+                    required
+                    type="date"
+                    value={contribForm.date}
+                    onChange={(e) => setContribForm({ ...contribForm, date: e.target.value })}
+                    className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">Notes</label>
+                <input
+                  type="text"
+                  value={contribForm.notes}
+                  onChange={(e) => setContribForm({ ...contribForm, notes: e.target.value })}
+                  placeholder="Optional reference or receipt note"
+                  className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-3 border-t border-midnight-800">
+                <button
+                  type="button"
+                  onClick={() => setShowContributionModal(false)}
+                  className="px-3 py-1.5 text-xs font-semibold text-slate-400 hover:text-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-1.5 bg-gold-500 hover:bg-gold-600 text-midnight-950 rounded-lg text-xs font-bold cursor-pointer"
+                >
+                  Save Contribution
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

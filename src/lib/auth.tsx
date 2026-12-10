@@ -8,7 +8,7 @@ import {
 } from '@/db';
 import { runCloudSync, type SyncStatusState } from '@/lib/sync';
 
-export type UserRole = 'admin' | 'secretary' | 'accountant' | 'standard';
+export type UserRole = 'admin' | 'secretary' | 'finance_secretary' | 'accountant' | 'standard';
 
 export interface WorkspaceUser {
   id: string;
@@ -21,6 +21,7 @@ export interface WorkspaceUser {
   email?: string;
   position?: string;
   isActive: boolean;
+  mustChangePin?: boolean;
   createdAt: string;
 }
 
@@ -50,6 +51,7 @@ export interface RolePermissions {
   canManageUsers: boolean;
   canManageChurchProfile: boolean;
   canWriteMembers: boolean;
+  canWriteMemberAnalysis: boolean;
   canWriteEvents: boolean;
   canWriteAccounting: boolean;
   canWriteBibleStudy: boolean;
@@ -65,6 +67,7 @@ export function getRolePermissions(role: UserRole): RolePermissions {
         canManageUsers: true,
         canManageChurchProfile: true,
         canWriteMembers: true,
+        canWriteMemberAnalysis: true,
         canWriteEvents: true,
         canWriteAccounting: true,
         canWriteBibleStudy: true,
@@ -74,9 +77,10 @@ export function getRolePermissions(role: UserRole): RolePermissions {
       };
     case 'secretary':
       return {
-        canManageUsers: false,
+        canManageUsers: true,
         canManageChurchProfile: true,
         canWriteMembers: true,
+        canWriteMemberAnalysis: true,
         canWriteEvents: true,
         canWriteAccounting: false,
         canWriteBibleStudy: true,
@@ -84,17 +88,31 @@ export function getRolePermissions(role: UserRole): RolePermissions {
         canRestoreBackup: false,
         roleLabel: 'Secretary'
       };
+    case 'finance_secretary':
+      return {
+        canManageUsers: false,
+        canManageChurchProfile: false,
+        canWriteMembers: false,
+        canWriteMemberAnalysis: true,
+        canWriteEvents: true,
+        canWriteAccounting: true,
+        canWriteBibleStudy: false,
+        canWipeDatabase: false,
+        canRestoreBackup: false,
+        roleLabel: 'Finance Secretary'
+      };
     case 'accountant':
       return {
         canManageUsers: false,
         canManageChurchProfile: false,
         canWriteMembers: false,
+        canWriteMemberAnalysis: false,
         canWriteEvents: false,
         canWriteAccounting: true,
         canWriteBibleStudy: false,
         canWipeDatabase: false,
         canRestoreBackup: false,
-        roleLabel: 'Accountant / Treasurer'
+        roleLabel: 'Treasurer'
       };
     case 'standard':
     default:
@@ -102,12 +120,13 @@ export function getRolePermissions(role: UserRole): RolePermissions {
         canManageUsers: false,
         canManageChurchProfile: false,
         canWriteMembers: false,
+        canWriteMemberAnalysis: false,
         canWriteEvents: false,
         canWriteAccounting: false,
         canWriteBibleStudy: false,
         canWipeDatabase: false,
         canRestoreBackup: false,
-        roleLabel: 'Standard User (Read-Only)'
+        roleLabel: 'Standard Member (Read-Only)'
       };
   }
 }
@@ -287,6 +306,11 @@ interface AuthContextValue {
   enterLocalSandbox: () => void;
   logout: () => void;
   verifyActivePin: (pin: string) => Promise<boolean>;
+  changeMyPin: (params: {
+    action: 'change' | 'keep';
+    currentPin?: string;
+    newPin?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
   updateActiveUserProfile: (partial: Partial<WorkspaceUser>) => void;
   updateActiveTenantProfile: (partial: Partial<WorkspaceTenant>) => void;
   syncNow: () => Promise<void>;
@@ -307,7 +331,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const [isOfflineSession, setIsOfflineSession] = useState(false);
-  const [isLocalSandbox, setIsLocalSandbox] = useState(false);
+  const [isLocalSandbox, setIsLocalSandbox] = useState(() => Boolean(!isExpired && stored?.tenant?.id === 'LOCAL-SANDBOX'));
   const [knownWorkspaces, setKnownWorkspaces] = useState<KnownWorkspaceMeta[]>(() => loadKnownWorkspaces());
 
   const [syncState, setSyncState] = useState<SyncStatusState>({
@@ -322,10 +346,42 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   userRef.current = user;
   tenantRef.current = tenant;
 
-  // Initialize active DB if session exists
+  // Initialize active DB & restore server session token from HttpOnly cookie if active session exists
   useEffect(() => {
-    if (stored && !isExpired) {
-      switchActiveDatabase(stored.tenant.id);
+    if (isExpired) {
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' }
+      }).catch(() => {});
+      return;
+    }
+
+    if (stored) {
+      if (stored.tenant.id === 'LOCAL-SANDBOX') {
+        switchActiveDatabase(null);
+      } else {
+        switchActiveDatabase(stored.tenant.id);
+        if (navigator.onLine) {
+          fetch('/api/auth/me', { credentials: 'include' })
+            .then(async (res) => {
+              if (!res.ok) return;
+              const data = await res.json();
+              if (data?.token && data?.user && data?.tenant) {
+                inMemoryBearerToken = data.token;
+                setUser(data.user);
+                setTenant(data.tenant);
+                userRef.current = data.user;
+                tenantRef.current = data.tenant;
+                saveStoredSession(data.user, data.tenant);
+                setTimeout(() => {
+                  void syncNow();
+                }, 50);
+              }
+            })
+            .catch(() => {});
+        }
+      }
     }
   }, []);
 
@@ -377,9 +433,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const syncNow = useCallback(async () => {
     const activeTenant = tenantRef.current;
-    const token = inMemoryBearerToken;
-    if (!activeTenant || !token) {
+    if (!activeTenant || activeTenant.id === 'LOCAL-SANDBOX') {
       if (activeTenant) await refreshPendingCount(activeTenant.id);
+      return;
+    }
+    const token = inMemoryBearerToken || '';
+    if (!token && !navigator.onLine) {
+      await refreshPendingCount(activeTenant.id);
       return;
     }
 
@@ -478,7 +538,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       const res = await fetch('/api/auth/create-workspace', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest'
+        },
         body: JSON.stringify({
           churchName: params.churchName,
           branch: params.branch,
@@ -559,7 +623,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       try {
         const res = await fetch('/api/auth/login', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest'
+          },
           body: JSON.stringify({
             tenantId: cleanTenantId,
             username: cleanUsername,
@@ -726,6 +794,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const logout = useCallback(() => {
     inMemoryBearerToken = null;
     clearStoredSession();
+    fetch('/api/auth/logout', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'XMLHttpRequest' }
+    }).catch(() => {});
     setUser(null);
     setTenant(null);
     setIsOfflineSession(false);
@@ -743,13 +816,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (!activeUser || !activeTenant) return false;
     if (!/^\d{4}$/.test(pin)) return false;
 
-    if (inMemoryBearerToken && navigator.onLine) {
+    if (navigator.onLine) {
       try {
         const res = await fetch('/api/auth/verify-pin', {
           method: 'POST',
+          credentials: 'include',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${inMemoryBearerToken}`
+            'X-Requested-With': 'XMLHttpRequest',
+            ...(inMemoryBearerToken ? { Authorization: `Bearer ${inMemoryBearerToken}` } : {})
           },
           body: JSON.stringify({ pin })
         });
@@ -765,6 +840,61 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return verifyOfflinePinVerifier(pin, offlineRecord.pinVerifier);
     }
     return false;
+  }, []);
+
+  const changeMyPin: AuthContextValue['changeMyPin'] = useCallback(async ({ action, currentPin, newPin }) => {
+    const activeUser = userRef.current;
+    const activeTenant = tenantRef.current;
+    if (!activeUser || !activeTenant) {
+      return { ok: false, error: 'No active session found.' };
+    }
+    if (action === 'change' && !/^\d{4}$/.test(newPin || '')) {
+      return { ok: false, error: 'New PIN must be exactly 4 numeric digits.' };
+    }
+    if (!navigator.onLine) {
+      return { ok: false, error: 'Internet connection is required to update your server-synced PIN.' };
+    }
+
+    try {
+      const res = await fetch('/api/auth/change-pin', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+          ...(inMemoryBearerToken ? { Authorization: `Bearer ${inMemoryBearerToken}` } : {})
+        },
+        body: JSON.stringify({ action, currentPin, newPin })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'Failed to update PIN.' };
+      }
+
+      const updatedUser = (data.user || { ...activeUser, mustChangePin: false }) as WorkspaceUser;
+
+      if (action === 'change' && newPin) {
+        const pinVerifier = await createOfflinePinVerifier(newPin);
+        await offlineAuthDb.offline_accounts.put({
+          key: `${activeTenant.id}:${activeUser.username}`,
+          tenantId: activeTenant.id,
+          tenantName: activeTenant.name,
+          userId: updatedUser.id,
+          username: updatedUser.username,
+          fullName: updatedUser.fullName,
+          role: updatedUser.role,
+          pinVerifier,
+          updatedAt: new Date().toISOString()
+        });
+      }
+
+      setUser(updatedUser);
+      userRef.current = updatedUser;
+      saveStoredSession(updatedUser, activeTenant);
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Network error updating PIN.' };
+    }
   }, []);
 
   const updateActiveUserProfile = useCallback((partial: Partial<WorkspaceUser>) => {
@@ -813,6 +943,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         enterLocalSandbox,
         logout,
         verifyActivePin,
+        changeMyPin,
         updateActiveUserProfile,
         updateActiveTenantProfile,
         syncNow

@@ -1,7 +1,7 @@
 // Runtime-agnostic multi-tenant Cloudflare D1 / SQLite API engine
 // Compatible with both Cloudflare Pages Functions / Workers (env.DB) and Node.js Express (node:sqlite / D1 REST API)
 
-export type UserRole = 'admin' | 'secretary' | 'accountant' | 'standard';
+export type UserRole = 'admin' | 'secretary' | 'finance_secretary' | 'accountant' | 'standard';
 
 export type SyncTableName =
   | 'members'
@@ -41,7 +41,7 @@ export interface AuthSessionClaims {
   exp: number;
 }
 
-const VALID_ROLES: ReadonlySet<string> = new Set(['admin', 'secretary', 'accountant', 'standard']);
+const VALID_ROLES: ReadonlySet<string> = new Set(['admin', 'secretary', 'finance_secretary', 'accountant', 'standard']);
 
 // In-memory random fallback secret (per-process) if SESSION_SECRET env var is not configured
 let inMemoryFallbackSecret: string | null = null;
@@ -203,20 +203,78 @@ export function canMutateTable(role: UserRole, table: SyncTableName): boolean {
   if (role === 'secretary') {
     return table !== 'transactions';
   }
+  if (role === 'finance_secretary') {
+    return table === 'events' || table === 'transactions';
+  }
   if (role === 'accountant') {
     return table === 'transactions';
   }
   return false; // 'standard' is read-only on church administration & accounting records
 }
 
-function jsonResponse(data: unknown, status = 200): Response {
+function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'Cache-Control': 'no-store',
+    ...(extraHeaders || {})
+  };
   return new Response(JSON.stringify(data), {
     status,
-    headers: {
-      'Content-Type': 'application/json',
-      'Cache-Control': 'no-store'
-    }
+    headers
   });
+}
+
+function isHttpsRequest(request: Request): boolean {
+  const proto = request.headers.get('x-forwarded-proto') || '';
+  if (proto.toLowerCase().includes('https')) return true;
+  try {
+    return new URL(request.url).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function buildSessionCookieHeader(request: Request, token: string, maxAgeSeconds: number): string {
+  const secure = isHttpsRequest(request);
+  if (secure) {
+    return `cm_session=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; Secure; SameSite=None; Partitioned`;
+  }
+  return `cm_session=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAgeSeconds}; HttpOnly; SameSite=Lax`;
+}
+
+function extractCookieValue(request: Request, cookieName: string): string | null {
+  const raw = request.headers.get('Cookie');
+  if (!raw) return null;
+  const parts = raw.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === cookieName) {
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return part.slice(idx + 1).trim();
+      }
+    }
+  }
+  return null;
+}
+
+function hasValidCookieMutationCsrf(request: Request): boolean {
+  const method = request.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+  if (request.headers.get('X-Requested-With') === 'XMLHttpRequest') return true;
+  const origin = request.headers.get('Origin');
+  const host = request.headers.get('X-Forwarded-Host') || request.headers.get('Host');
+  if (origin && host) {
+    try {
+      return new URL(origin).host === host;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 function generateTenantId(): string {
@@ -267,12 +325,13 @@ const SCHEMA_STATEMENTS = [
     full_name TEXT NOT NULL,
     username TEXT NOT NULL,
     pin_hash TEXT NOT NULL,
-    role TEXT NOT NULL CHECK(role IN ('admin', 'secretary', 'accountant', 'standard')),
+    role TEXT NOT NULL CHECK(role IN ('admin', 'secretary', 'finance_secretary', 'accountant', 'standard')),
     profile_image TEXT DEFAULT '',
     phone TEXT DEFAULT '',
     email TEXT DEFAULT '',
     position TEXT DEFAULT '',
     is_active INTEGER NOT NULL DEFAULT 1,
+    must_change_pin INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(tenant_id, username)
@@ -439,6 +498,7 @@ const SCHEMA_MIGRATIONS = [
   `ALTER TABLE users ADD COLUMN phone TEXT DEFAULT ''`,
   `ALTER TABLE users ADD COLUMN email TEXT DEFAULT ''`,
   `ALTER TABLE users ADD COLUMN position TEXT DEFAULT ''`,
+  `ALTER TABLE users ADD COLUMN must_change_pin INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE bible_versions ADD COLUMN chunk_count INTEGER NOT NULL DEFAULT 0`
 ];
 
@@ -455,16 +515,81 @@ export async function ensureSchema(db: D1DatabaseLike): Promise<void> {
       // Column already exists
     }
   }
+
+  // Ensure existing users table CHECK constraint allows 'finance_secretary'
+  try {
+    const tableInfo = await db
+      .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'")
+      .first<{ sql?: string }>();
+    const sqlText = String(tableInfo?.sql || '');
+    if (sqlText && !sqlText.includes('finance_secretary')) {
+      await db.prepare(`DROP TABLE IF EXISTS users_migrated`).run();
+      await db
+        .prepare(
+          `CREATE TABLE users_migrated (
+            id TEXT PRIMARY KEY,
+            tenant_id TEXT NOT NULL,
+            full_name TEXT NOT NULL,
+            username TEXT NOT NULL,
+            pin_hash TEXT NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ('admin', 'secretary', 'finance_secretary', 'accountant', 'standard')),
+            profile_image TEXT DEFAULT '',
+            phone TEXT DEFAULT '',
+            email TEXT DEFAULT '',
+            position TEXT DEFAULT '',
+            is_active INTEGER NOT NULL DEFAULT 1,
+            must_change_pin INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            UNIQUE(tenant_id, username)
+          )`
+        )
+        .run();
+      await db
+        .prepare(
+          `INSERT OR IGNORE INTO users_migrated (
+            id, tenant_id, full_name, username, pin_hash, role,
+            profile_image, phone, email, position, is_active, must_change_pin, created_at, updated_at
+          )
+          SELECT
+            id, tenant_id, full_name, username, pin_hash, role,
+            COALESCE(profile_image, ''), COALESCE(phone, ''), COALESCE(email, ''), COALESCE(position, ''),
+            is_active, COALESCE(must_change_pin, 0), created_at, updated_at
+          FROM users`
+        )
+        .run();
+      await db.prepare(`DROP TABLE users`).run();
+      await db.prepare(`ALTER TABLE users_migrated RENAME TO users`).run();
+      await db.prepare(`CREATE INDEX IF NOT EXISTS idx_users_tenant ON users(tenant_id)`).run();
+    }
+  } catch (err) {
+    console.warn('[ensureSchema users table check migration warning]', err);
+  }
+
   schemaInitialized = true;
 }
 
 async function authenticateRequest(
   request: Request,
   ctx: ServerRuntimeContext
-): Promise<{ claims: AuthSessionClaims; dbUser: Record<string, unknown>; dbTenant: Record<string, unknown> } | null> {
+): Promise<{ claims: AuthSessionClaims; dbUser: Record<string, unknown>; dbTenant: Record<string, unknown>; token: string } | null> {
   const authHeader = request.headers.get('Authorization') || '';
-  if (!authHeader.startsWith('Bearer ')) return null;
-  const token = authHeader.slice(7).trim();
+  let token = '';
+  let usedCookie = false;
+
+  if (authHeader.startsWith('Bearer ')) {
+    token = authHeader.slice(7).trim();
+  } else {
+    const cookieTok = extractCookieValue(request, 'cm_session');
+    if (cookieTok) {
+      if (!hasValidCookieMutationCsrf(request)) {
+        return null;
+      }
+      token = cookieTok;
+      usedCookie = true;
+    }
+  }
+
   if (!token) return null;
 
   const secret = getSigningSecret(ctx.sessionSecret);
@@ -472,7 +597,7 @@ async function authenticateRequest(
   if (!claims) return null;
 
   const dbUser = await ctx.db
-    .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, created_at FROM users WHERE id = ? AND tenant_id = ?')
+    .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, created_at FROM users WHERE id = ? AND tenant_id = ?')
     .bind(claims.userId, claims.tenantId)
     .first<Record<string, unknown>>();
 
@@ -487,7 +612,8 @@ async function authenticateRequest(
 
   // Always trust live role from database
   claims.role = String(dbUser.role) as UserRole;
-  return { claims, dbUser, dbTenant };
+  void usedCookie;
+  return { claims, dbUser, dbTenant, token };
 }
 
 function formatPublicUser(row: Record<string, unknown>) {
@@ -502,6 +628,7 @@ function formatPublicUser(row: Record<string, unknown>) {
     email: String(row.email || ''),
     position: String(row.position || ''),
     isActive: Number(row.is_active) === 1,
+    mustChangePin: Number(row.must_change_pin) === 1,
     createdAt: String(row.created_at || '')
   };
 }
@@ -624,8 +751,8 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
 
       await ctx.db
         .prepare(
-          `INSERT INTO users (id, tenant_id, full_name, username, pin_hash, role, is_active, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'admin', 1, ?, ?)`
+          `INSERT INTO users (id, tenant_id, full_name, username, pin_hash, role, is_active, must_change_pin, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'admin', 1, 0, ?, ?)`
         )
         .bind(adminId, tenantId, fullName, username, pinHash, now, now)
         .run();
@@ -653,6 +780,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
           email: '',
           position: 'Church Admin',
           isActive: true,
+          mustChangePin: false,
           createdAt: now
         },
         tenant: {
@@ -669,7 +797,9 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
           createdAt: now,
           updatedAt: now
         }
-      }, 201);
+      }, 201, {
+        'Set-Cookie': buildSessionCookieHeader(request, token, 60 * 60 * 24 * 7)
+      });
     }
 
     // 3. Login into Existing Church Workspace
@@ -695,7 +825,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       }
 
       const dbUser = await ctx.db
-        .prepare('SELECT id, tenant_id, full_name, username, pin_hash, role, profile_image, phone, email, position, is_active, created_at FROM users WHERE tenant_id = ? AND username = ?')
+        .prepare('SELECT id, tenant_id, full_name, username, pin_hash, role, profile_image, phone, email, position, is_active, must_change_pin, created_at FROM users WHERE tenant_id = ? AND username = ?')
         .bind(tenantId, username)
         .first<Record<string, unknown>>();
 
@@ -723,6 +853,8 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         token,
         user: formatPublicUser(dbUser),
         tenant: formatTenant(dbTenant)
+      }, 200, {
+        'Set-Cookie': buildSessionCookieHeader(request, token, 60 * 60 * 24 * 7)
       });
     }
 
@@ -747,14 +879,88 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       return jsonResponse({ ok: true });
     }
 
-    // 5. Current Session Profile
+    // 5. Current Session Profile (+ restores in-memory token from HttpOnly session cookie on reload)
     if (path === '/api/auth/me' && method === 'GET') {
       const auth = await authenticateRequest(request, ctx);
       if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
       return jsonResponse({
+        token: auth.token,
         user: formatPublicUser(auth.dbUser),
         tenant: formatTenant(auth.dbTenant)
       });
+    }
+
+    // 5b. Logout (clears HttpOnly session cookie)
+    if (path === '/api/auth/logout' && method === 'POST') {
+      if (!hasValidCookieMutationCsrf(request)) {
+        return jsonResponse({ error: 'CSRF validation failed' }, 403);
+      }
+      return jsonResponse({ ok: true }, 200, {
+        'Set-Cookie': buildSessionCookieHeader(request, '', 0)
+      });
+    }
+
+    // 5c. First-Login PIN Resolution or Voluntary Self PIN Change
+    if (path === '/api/auth/change-pin' && method === 'POST') {
+      const auth = await authenticateRequest(request, ctx);
+      if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
+
+      const body = await readJsonBody(request);
+      if (!body) return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+
+      const action = String(body.action || 'change');
+      const now = new Date().toISOString();
+
+      const row = await ctx.db
+        .prepare('SELECT pin_hash, must_change_pin FROM users WHERE id = ? AND tenant_id = ?')
+        .bind(auth.claims.userId, auth.claims.tenantId)
+        .first<Record<string, unknown>>();
+
+      if (!row) return jsonResponse({ error: 'User account not found.' }, 404);
+
+      if (action === 'keep') {
+        await ctx.db
+          .prepare('UPDATE users SET must_change_pin = 0, updated_at = ? WHERE id = ? AND tenant_id = ?')
+          .bind(now, auth.claims.userId, auth.claims.tenantId)
+          .run();
+
+        const updated = await ctx.db
+          .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, created_at FROM users WHERE id = ? AND tenant_id = ?')
+          .bind(auth.claims.userId, auth.claims.tenantId)
+          .first<Record<string, unknown>>();
+
+        return jsonResponse({ ok: true, user: formatPublicUser(updated!) });
+      }
+
+      const newPin = validatePin(String(body.newPin || ''));
+      if (!newPin) {
+        return jsonResponse({ error: 'New PIN must be exactly 4 numeric digits.' }, 400);
+      }
+
+      const isFirstLoginPending = Number(row.must_change_pin) === 1;
+      if (!isFirstLoginPending) {
+        const currentPin = validatePin(String(body.currentPin || ''));
+        if (!currentPin) {
+          return jsonResponse({ error: 'Current 4-digit PIN is required.' }, 400);
+        }
+        const currentMatches = await verifyPinHash(currentPin, String(row.pin_hash || ''));
+        if (!currentMatches) {
+          return jsonResponse({ error: 'Current PIN is incorrect.' }, 401);
+        }
+      }
+
+      const newHash = await hashPin(newPin);
+      await ctx.db
+        .prepare('UPDATE users SET pin_hash = ?, must_change_pin = 0, updated_at = ? WHERE id = ? AND tenant_id = ?')
+        .bind(newHash, now, auth.claims.userId, auth.claims.tenantId)
+        .run();
+
+      const updated = await ctx.db
+        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, created_at FROM users WHERE id = ? AND tenant_id = ?')
+        .bind(auth.claims.userId, auth.claims.tenantId)
+        .first<Record<string, unknown>>();
+
+      return jsonResponse({ ok: true, user: formatPublicUser(updated!) });
     }
 
     // 6. List Users in Tenant (Workspace Directory for Authenticated Users)
@@ -763,7 +969,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
 
       const res = await ctx.db
-        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, created_at FROM users WHERE tenant_id = ? ORDER BY created_at ASC')
+        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, created_at FROM users WHERE tenant_id = ? ORDER BY created_at ASC')
         .bind(auth.claims.tenantId)
         .all<Record<string, unknown>>();
 
@@ -772,12 +978,12 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       });
     }
 
-    // 7. Create User Account in Tenant (Admin Only)
+    // 7. Create User Account in Tenant (Admin or Secretary)
     if (path === '/api/users' && method === 'POST') {
       const auth = await authenticateRequest(request, ctx);
       if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
-      if (auth.claims.role !== 'admin') {
-        return jsonResponse({ error: 'Forbidden: Only Church Admins can create user accounts.' }, 403);
+      if (auth.claims.role !== 'admin' && auth.claims.role !== 'secretary') {
+        return jsonResponse({ error: 'Forbidden: Only Church Admins or Secretaries can create user accounts.' }, 403);
       }
 
       const body = await readJsonBody(request);
@@ -800,6 +1006,9 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       if (!VALID_ROLES.has(role)) {
         return jsonResponse({ error: 'Invalid role selected.' }, 400);
       }
+      if (auth.claims.role === 'secretary' && role === 'admin') {
+        return jsonResponse({ error: 'Forbidden: Secretaries cannot create Church Admin accounts.' }, 403);
+      }
 
       const dup = await ctx.db
         .prepare('SELECT id FROM users WHERE tenant_id = ? AND username = ?')
@@ -815,8 +1024,8 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
 
       await ctx.db
         .prepare(
-          `INSERT INTO users (id, tenant_id, full_name, username, pin_hash, role, is_active, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`
+          `INSERT INTO users (id, tenant_id, full_name, username, pin_hash, role, is_active, must_change_pin, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?, ?)`
         )
         .bind(id, auth.claims.tenantId, fullName, username, pinHash, role, now, now)
         .run();
@@ -833,24 +1042,25 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
           email: '',
           position: '',
           isActive: true,
+          mustChangePin: true,
           createdAt: now
         }
       }, 201);
     }
 
-    // 8. Update or Delete User Account in Tenant (Admin Only)
+    // 8. Update or Delete User Account in Tenant (Admin or Secretary)
     if (path.startsWith('/api/users/') && (method === 'PATCH' || method === 'DELETE')) {
       const auth = await authenticateRequest(request, ctx);
       if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
-      if (auth.claims.role !== 'admin') {
-        return jsonResponse({ error: 'Forbidden: Only Church Admins can modify user accounts.' }, 403);
+      if (auth.claims.role !== 'admin' && auth.claims.role !== 'secretary') {
+        return jsonResponse({ error: 'Forbidden: Only Church Admins or Secretaries can modify user accounts.' }, 403);
       }
 
       const targetId = path.slice('/api/users/'.length).trim();
       if (!targetId) return jsonResponse({ error: 'User ID required.' }, 400);
 
       const targetUser = await ctx.db
-        .prepare('SELECT id, tenant_id, full_name, username, role, is_active, created_at FROM users WHERE id = ? AND tenant_id = ?')
+        .prepare('SELECT id, tenant_id, full_name, username, role, is_active, must_change_pin, created_at FROM users WHERE id = ? AND tenant_id = ?')
         .bind(targetId, auth.claims.tenantId)
         .first<Record<string, unknown>>();
 
@@ -858,9 +1068,13 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         return jsonResponse({ error: 'User not found in this workspace.' }, 404);
       }
 
+      if (auth.claims.role === 'secretary' && String(targetUser.role) === 'admin') {
+        return jsonResponse({ error: 'Forbidden: Secretaries cannot modify or remove Church Admin accounts.' }, 403);
+      }
+
       if (method === 'DELETE') {
         if (targetId === auth.claims.userId) {
-          return jsonResponse({ error: 'You cannot delete your own active administrator account.' }, 400);
+          return jsonResponse({ error: 'You cannot delete your own active account.' }, 400);
         }
         await ctx.db
           .prepare('DELETE FROM users WHERE id = ? AND tenant_id = ?')
@@ -884,6 +1098,9 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       if (!VALID_ROLES.has(nextRole)) {
         return jsonResponse({ error: 'Invalid role.' }, 400);
       }
+      if (auth.claims.role === 'secretary' && nextRole === 'admin') {
+        return jsonResponse({ error: 'Forbidden: Secretaries cannot assign Church Admin role.' }, 403);
+      }
 
       // Prevent locking out the last active admin
       if (String(targetUser.role) === 'admin' && (nextRole !== 'admin' || nextActive === 0)) {
@@ -901,9 +1118,10 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         const nextPin = validatePin(String(body.pin));
         if (!nextPin) return jsonResponse({ error: 'New PIN must be exactly 4 numeric digits.' }, 400);
         const newHash = await hashPin(nextPin);
+        const resetMustChange = targetId === auth.claims.userId ? 0 : 1;
         await ctx.db
-          .prepare('UPDATE users SET full_name = ?, role = ?, is_active = ?, pin_hash = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
-          .bind(nextFullName, nextRole, nextActive, newHash, now, targetId, auth.claims.tenantId)
+          .prepare('UPDATE users SET full_name = ?, role = ?, is_active = ?, pin_hash = ?, must_change_pin = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+          .bind(nextFullName, nextRole, nextActive, newHash, resetMustChange, now, targetId, auth.claims.tenantId)
           .run();
       } else {
         await ctx.db
@@ -913,7 +1131,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       }
 
       const updated = await ctx.db
-        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, created_at FROM users WHERE id = ? AND tenant_id = ?')
+        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, created_at FROM users WHERE id = ? AND tenant_id = ?')
         .bind(targetId, auth.claims.tenantId)
         .first<Record<string, unknown>>();
 
@@ -1454,7 +1672,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
 
       // Reload latest dbUser after any sync push updates
       const freshDbUser = await ctx.db
-        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, created_at FROM users WHERE id = ? AND tenant_id = ?')
+        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, created_at FROM users WHERE id = ? AND tenant_id = ?')
         .bind(auth.claims.userId, tenantId)
         .first<Record<string, unknown>>();
 
