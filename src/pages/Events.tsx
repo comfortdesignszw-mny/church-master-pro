@@ -54,6 +54,8 @@ export function Events() {
   const [showAddForm, setShowAddForm] = useState(false);
   const [nameOption, setNameOption] = useState<string>("International Lord's Super");
   const [customName, setCustomName] = useState<string>("");
+  const [categoryOption, setCategoryOption] = useState<string>("International Event");
+  const [customCategory, setCustomCategory] = useState<string>("");
   const [form, setForm] = useState<ChurchEvent>({
     name: "International Lord's Super",
     venue: "",
@@ -61,7 +63,7 @@ export function Events() {
     endDate: "",
     time: "",
     expectedContribution: 0,
-    category: "Service",
+    category: "International Event",
     reminderSet: true
   });
 
@@ -87,11 +89,13 @@ export function Events() {
           endDate: "",
           time: "",
           expectedContribution: 0,
-          category: "Service",
+          category: "International Event",
           reminderSet: true
         });
         setNameOption("International Lord's Super");
         setCustomName("");
+        setCategoryOption("International Event");
+        setCustomCategory("");
         setShowAddForm(true);
         window.scrollTo({ top: 0, behavior: 'smooth' });
       }
@@ -111,11 +115,13 @@ export function Events() {
       endDate: "",
       time: "",
       expectedContribution: 0,
-      category: "Service",
+      category: "International Event",
       reminderSet: true
     });
     setNameOption("International Lord's Super");
     setCustomName("");
+    setCategoryOption("International Event");
+    setCustomCategory("");
     setEventsFormMode('add');
     setIsRecycling(false);
     setEditingEventId(null);
@@ -209,7 +215,7 @@ export function Events() {
 
   const eventPresets = [
     "International Lord's Super",
-    "May Lord's Super",
+    "May Lord's Super (Provincial)",
     "Pentecoast Conference",
     "July Meeting",
     "Women's Conference",
@@ -220,6 +226,17 @@ export function Events() {
     "Masowe",
     "Thanksgiving (Nhendo)",
     "Fundraising",
+    "Other"
+  ];
+
+  const categoryPresets = [
+    "International Event",
+    "Provincial Event",
+    "District Event",
+    "Branch Event",
+    "Service",
+    "Study Group",
+    "Community Outreach",
     "Other"
   ];
 
@@ -260,10 +277,18 @@ export function Events() {
         setTimeout(() => setEventNotice(null), 3500);
         return;
       }
+      const finalCategory = categoryOption === "Other" ? customCategory.trim() : categoryOption;
+      if (!finalCategory) {
+        setEventNotice('Please provide or select a valid event category.');
+        setTimeout(() => setEventNotice(null), 3500);
+        return;
+      }
+
       if (eventsFormMode === 'edit' && editingEventId) {
         await db.events.update(editingEventId, {
           ...form,
           name: finalEventName,
+          category: finalCategory,
           expectedContribution: Number(form.expectedContribution),
           reminderSet: form.reminderSet !== false
         });
@@ -276,15 +301,18 @@ export function Events() {
         await db.events.add({
           ...form,
           name: finalEventName,
+          category: finalCategory,
           expectedContribution: Number(form.expectedContribution),
           reminderSet: form.reminderSet !== false
         });
         setEventNotice(`${finalEventName} scheduled! Auto push alerts will fire 24h before and on ${form.date}.`);
       }
       setTimeout(() => setEventNotice(null), 5000);
-      setForm({ name: "International Lord's Super", venue: "", date: "", endDate: "", time: "", expectedContribution: 0, category: "Service", reminderSet: true });
+      setForm({ name: "International Lord's Super", venue: "", date: "", endDate: "", time: "", expectedContribution: 0, category: "International Event", reminderSet: true });
       setNameOption("International Lord's Super");
       setCustomName("");
+      setCategoryOption("International Event");
+      setCustomCategory("");
       setShowAddForm(false);
       setEventsFormMode('add');
       setIsRecycling(false);
@@ -296,15 +324,31 @@ export function Events() {
     }
   };
 
-  const handleEditEvent = (event: ChurchEvent) => {
-    if (!permissions.canWriteEvents) return;
-    if (eventPresets.includes(event.name)) {
+  const applyEventSelectionsToForm = (event: ChurchEvent) => {
+    if (event.name === "May Lord's Super") {
+      setNameOption("May Lord's Super (Provincial)");
+      setCustomName("");
+    } else if (eventPresets.filter(p => p !== "Other").includes(event.name)) {
       setNameOption(event.name);
       setCustomName("");
     } else {
       setNameOption("Other");
       setCustomName(event.name);
     }
+
+    const evtCategory = event.category || "International Event";
+    if (categoryPresets.filter(c => c !== "Other").includes(evtCategory)) {
+      setCategoryOption(evtCategory);
+      setCustomCategory("");
+    } else {
+      setCategoryOption("Other");
+      setCustomCategory(evtCategory);
+    }
+  };
+
+  const handleEditEvent = (event: ChurchEvent) => {
+    if (!permissions.canWriteEvents) return;
+    applyEventSelectionsToForm(event);
     setForm({
       name: event.name,
       venue: event.venue || "",
@@ -312,7 +356,7 @@ export function Events() {
       endDate: event.endDate || "",
       time: event.time || "",
       expectedContribution: event.expectedContribution || 0,
-      category: event.category || "Service",
+      category: event.category || "International Event",
       reminderSet: event.reminderSet !== false
     });
     setEditingEventId(event.id || null);
@@ -324,13 +368,7 @@ export function Events() {
 
   const handleRecycleEvent = (event: ChurchEvent) => {
     if (!permissions.canWriteEvents) return;
-    if (eventPresets.includes(event.name)) {
-      setNameOption(event.name);
-      setCustomName("");
-    } else {
-      setNameOption("Other");
-      setCustomName(event.name);
-    }
+    applyEventSelectionsToForm(event);
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     const nextStartDate = shiftDateOneYearForward(event.date, today);
@@ -355,7 +393,7 @@ export function Events() {
       endDate: nextEndDate,
       time: event.time || "",
       expectedContribution: event.expectedContribution || 0,
-      category: event.category || "Service",
+      category: event.category || "International Event",
       reminderSet: true
     });
     setEditingEventId(event.id || null);
@@ -429,8 +467,11 @@ Please join us!`;
                 setEventsFormMode('add');
                 setIsRecycling(false);
                 setEditingEventId(null);
-                setForm({ name: "International Lord's Super", venue: "", date: "", endDate: "", time: "", expectedContribution: 0, category: "Service", reminderSet: true });
+                setForm({ name: "International Lord's Super", venue: "", date: "", endDate: "", time: "", expectedContribution: 0, category: "International Event", reminderSet: true });
                 setNameOption("International Lord's Super");
+                setCustomName("");
+                setCategoryOption("International Event");
+                setCustomCategory("");
                 setShowAddForm(!showAddForm);
               }}
               className="w-full sm:w-auto inline-flex justify-center items-center gap-1.5 md:gap-2 bg-gold-500 hover:bg-gold-600 text-midnight-950 px-3 py-1.5 md:px-4 md:py-2 rounded-md font-bold text-xs md:text-sm transition shadow-[0_0_15px_rgba(251,191,36,0.15)]"
@@ -462,36 +503,27 @@ Please join us!`;
             )}
           </div>
           <form onSubmit={handleSubmit} className="grid grid-cols-1 md:grid-cols-2 gap-4 md:gap-6">
+             {/* Event Name Section (plus Specify Other Event Name immediately below, before Category) */}
              <div className="md:col-span-2 space-y-3 md:space-y-4">
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div>
-                     <label className="block text-[10px] md:text-xs font-bold text-slate-400 mb-1.5 md:mb-2 uppercase tracking-wide">Event Name *</label>
-                     <select 
-                       required 
-                       value={nameOption} 
-                       onChange={e => setNameOption(e.target.value)} 
-                       className="w-full bg-midnight-950 border border-midnight-700 rounded-md px-3 py-2 text-slate-200 focus:outline-none focus:ring-1 focus:ring-gold-500 text-xs md:text-sm"
-                     >
-                       {eventPresets.map(preset => (
-                         <option key={preset} value={preset}>{preset}</option>
-                       ))}
-                     </select>
-                  </div>
-                  <div>
-                     <label className="block text-[10px] md:text-xs font-bold text-slate-400 mb-1.5 md:mb-2 uppercase tracking-wide">Category *</label>
-                     <select 
-                       required 
-                       value={form.category || "Service"} 
-                       onChange={e => setForm({...form, category: e.target.value as any})} 
-                       className="w-full bg-midnight-950 border border-midnight-700 rounded-md px-3 py-2 text-slate-200 focus:outline-none focus:ring-1 focus:ring-gold-500 text-xs md:text-sm font-semibold"
-                     >
-                       <option value="Service">Service</option>
-                       <option value="Study Group">Study Group</option>
-                       <option value="Community Outreach">Community Outreach</option>
-                       <option value="Other">Other</option>
-                     </select>
-                  </div>
+                <div>
+                   <label className="block text-[10px] md:text-xs font-bold text-slate-400 mb-1.5 md:mb-2 uppercase tracking-wide">Event Name *</label>
+                   <select 
+                     required 
+                     value={nameOption} 
+                     onChange={e => {
+                       setNameOption(e.target.value);
+                       if (e.target.value !== "Other") {
+                         setCustomName("");
+                       }
+                     }} 
+                     className="w-full bg-midnight-950 border border-midnight-700 rounded-md px-3 py-2 text-slate-200 focus:outline-none focus:ring-1 focus:ring-gold-500 text-xs md:text-sm"
+                   >
+                     {eventPresets.map(preset => (
+                       <option key={preset} value={preset}>{preset}</option>
+                     ))}
+                   </select>
                 </div>
+
                 {nameOption === "Other" && (
                   <div className="animate-in fade-in slide-in-from-top-2 duration-155">
                      <label className="block text-[10px] md:text-xs font-bold text-slate-400 mb-1.5 md:mb-2 uppercase tracking-wide">Specify Other Event Name *</label>
@@ -502,6 +534,41 @@ Please join us!`;
                        onChange={e => setCustomName(e.target.value)} 
                        className="w-full bg-midnight-950 border border-midnight-700 rounded-md px-3 py-2 text-slate-200 focus:outline-none focus:ring-1 focus:ring-gold-500 font-bold text-xs md:text-sm" 
                        placeholder="Specify custom event title" 
+                     />
+                  </div>
+                )}
+
+                <div>
+                   <label className="block text-[10px] md:text-xs font-bold text-slate-400 mb-1.5 md:mb-2 uppercase tracking-wide">Category *</label>
+                   <select 
+                     required 
+                     value={categoryOption} 
+                     onChange={e => {
+                       const val = e.target.value;
+                       setCategoryOption(val);
+                       if (val !== "Other") {
+                         setCustomCategory("");
+                         setForm({ ...form, category: val });
+                       }
+                     }} 
+                     className="w-full bg-midnight-950 border border-midnight-700 rounded-md px-3 py-2 text-slate-200 focus:outline-none focus:ring-1 focus:ring-gold-500 text-xs md:text-sm font-semibold"
+                   >
+                     {categoryPresets.map(cat => (
+                       <option key={cat} value={cat}>{cat}</option>
+                     ))}
+                   </select>
+                </div>
+
+                {categoryOption === "Other" && (
+                  <div className="animate-in fade-in slide-in-from-top-2 duration-155">
+                     <label className="block text-[10px] md:text-xs font-bold text-slate-400 mb-1.5 md:mb-2 uppercase tracking-wide">Specify Other Category *</label>
+                     <input 
+                       required 
+                       type="text" 
+                       value={customCategory} 
+                       onChange={e => setCustomCategory(e.target.value)} 
+                       className="w-full bg-midnight-950 border border-midnight-700 rounded-md px-3 py-2 text-slate-200 focus:outline-none focus:ring-1 focus:ring-gold-500 font-bold text-xs md:text-sm" 
+                       placeholder="Specify custom event category" 
                      />
                   </div>
                 )}
@@ -596,9 +663,14 @@ Please join us!`;
               <div className="flex justify-between items-start mb-4 gap-2">
                 <div>
                   <h3 className="font-display font-bold text-xl text-slate-100 leading-tight">{event.name}</h3>
-                  <div className="flex items-center gap-1.5 mt-2">
+                  <div className="flex flex-wrap items-center gap-2 mt-2">
                      <span className={`w-2 h-2 rounded-full ${statusInfo.color} animate-pulse`} />
                      <span className={`text-[10px] font-bold uppercase tracking-wider ${statusInfo.text}`}>{statusInfo.status}</span>
+                     {event.category && (
+                       <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                         • {event.category}
+                       </span>
+                     )}
                   </div>
                 </div>
                 <div className="flex items-center gap-1 flex-wrap justify-end">
@@ -791,12 +863,14 @@ Please join us!`;
                       {dayEvents.map(e => {
                         const cat = e.category || "Service";
                         let btnStyle = "bg-emerald-500/10 hover:bg-emerald-500/25 border-emerald-500/20 text-emerald-300";
-                        if (cat === "Study Group") {
+                        if (cat === "International Event" || cat === "Study Group") {
                           btnStyle = "bg-gold-500/10 hover:bg-gold-500/25 border-gold-500/20 text-gold-300";
-                        } else if (cat === "Community Outreach") {
+                        } else if (cat === "Provincial Event" || cat === "Community Outreach") {
                           btnStyle = "bg-purple-500/10 hover:bg-purple-500/25 border-purple-500/20 text-purple-300";
-                        } else if (cat === "Other") {
+                        } else if (cat === "District Event" || cat === "Other" || !categoryPresets.includes(cat)) {
                           btnStyle = "bg-blue-500/10 hover:bg-blue-500/25 border-blue-500/20 text-blue-300";
+                        } else if (cat === "Branch Event") {
+                          btnStyle = "bg-emerald-500/10 hover:bg-emerald-500/25 border-emerald-500/20 text-emerald-300";
                         }
 
                         return (

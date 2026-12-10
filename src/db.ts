@@ -38,7 +38,7 @@ export interface ChurchEvent {
   expectedContribution: number;
   reminderSet?: boolean;
   rsvps?: Record<number, 'Attending' | 'Maybe' | 'Declined'>;
-  category?: 'Service' | 'Study Group' | 'Community Outreach' | 'Other';
+  category?: string;
 }
 
 export interface Transaction {
