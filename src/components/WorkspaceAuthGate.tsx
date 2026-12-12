@@ -22,23 +22,21 @@ export function WorkspaceAuthGate() {
     knownWorkspaces,
     createWorkspace,
     loginToWorkspace,
-    reauthenticateExpiredSession,
-    enterLocalSandbox,
-    isSessionExpired,
-    expiredSessionMeta
+    enterLocalSandbox
   } = useAuth();
 
-  const [mode, setMode] = useState<'login' | 'create'>(() => (isSessionExpired ? 'login' : 'login'));
+  const [mode, setMode] = useState<'login' | 'create'>('login');
   const [isOnline, setIsOnline] = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
   const [hasLegacyData, setHasLegacyData] = useState(false);
 
-  // If session expired, load the expired session workspace username & tenant ID automatically
   const lastKnown = knownWorkspaces[0];
 
-  // Login form state
-  const [loginTenantId, setLoginTenantId] = useState(() => expiredSessionMeta?.tenantId || lastKnown?.tenantId || '');
-  const [loginUsername, setLoginUsername] = useState(() => expiredSessionMeta?.username || lastKnown?.lastUsername || '');
+  // Login form state (Church Name is optional — system auto-detects workspace by Username + PIN)
+  const [loginChurchName, setLoginChurchName] = useState(() => lastKnown?.churchName || '');
+  const [selectedKnownTenantId, setSelectedKnownTenantId] = useState(() => lastKnown?.tenantId || '');
+  const [loginUsername, setLoginUsername] = useState(() => lastKnown?.lastUsername || '');
   const [loginPin, setLoginPin] = useState('');
+  const [needsChurchDisambiguation, setNeedsChurchDisambiguation] = useState(false);
 
   // Create workspace form state
   const [churchName, setChurchName] = useState('');
@@ -74,18 +72,17 @@ export function WorkspaceAuthGate() {
     setErrorMsg('');
     setSubmitting(true);
     try {
-      let res;
-      if (isSessionExpired) {
-        res = await reauthenticateExpiredSession(loginPin);
-      } else {
-        res = await loginToWorkspace({
-          tenantId: loginTenantId,
-          username: loginUsername,
-          pin: loginPin
-        });
-      }
+      const res = await loginToWorkspace({
+        tenantId: selectedKnownTenantId || undefined,
+        churchName: loginChurchName.trim() || undefined,
+        username: loginUsername,
+        pin: loginPin
+      });
       if (!res.ok) {
+        setNeedsChurchDisambiguation(Boolean(res.requiresChurchName));
         setErrorMsg(res.error || 'Sign-in failed.');
+      } else {
+        setNeedsChurchDisambiguation(false);
       }
     } finally {
       setSubmitting(false);
@@ -161,55 +158,41 @@ export function WorkspaceAuthGate() {
           </div>
         </div>
 
-        {/* Mode Switch Tabs (hidden if session expired prompt) */}
-        {!isSessionExpired && (
-          <div className="grid grid-cols-2 border-b border-midnight-800 bg-midnight-950/30 p-1.5 gap-1.5">
-            <button
-              type="button"
-              onClick={() => {
-                setMode('login');
-                setErrorMsg('');
-              }}
-              className={`py-2.5 px-3 rounded-lg text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-2 transition cursor-pointer ${
-                mode === 'login'
-                  ? 'bg-gold-500 text-midnight-950 shadow-sm'
-                  : 'text-slate-400 hover:text-white hover:bg-midnight-800/60'
-              }`}
-            >
-              <LogIn className="w-3.5 h-3.5" />
-              <span>Sign In to Workspace</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setMode('create');
-                setErrorMsg('');
-              }}
-              className={`py-2.5 px-3 rounded-lg text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-2 transition cursor-pointer ${
-                mode === 'create'
-                  ? 'bg-gold-500 text-midnight-950 shadow-sm'
-                  : 'text-slate-400 hover:text-white hover:bg-midnight-800/60'
-              }`}
-            >
-              <UserPlus className="w-3.5 h-3.5" />
-              <span>Create Church Workspace</span>
-            </button>
-          </div>
-        )}
+        {/* Mode Switch Tabs */}
+        <div className="grid grid-cols-2 border-b border-midnight-800 bg-midnight-950/30 p-1.5 gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setMode('login');
+              setErrorMsg('');
+            }}
+            className={`py-2.5 px-3 rounded-lg text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-2 transition cursor-pointer ${
+              mode === 'login'
+                ? 'bg-gold-500 text-midnight-950 shadow-sm'
+                : 'text-slate-400 hover:text-white hover:bg-midnight-800/60'
+            }`}
+          >
+            <LogIn className="w-3.5 h-3.5" />
+            <span>Sign In to Workspace</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMode('create');
+              setErrorMsg('');
+            }}
+            className={`py-2.5 px-3 rounded-lg text-xs font-bold uppercase tracking-wider flex items-center justify-center gap-2 transition cursor-pointer ${
+              mode === 'create'
+                ? 'bg-gold-500 text-midnight-950 shadow-sm'
+                : 'text-slate-400 hover:text-white hover:bg-midnight-800/60'
+            }`}
+          >
+            <UserPlus className="w-3.5 h-3.5" />
+            <span>Create Church Workspace</span>
+          </button>
+        </div>
 
         <div className="p-6 md:p-7 space-y-5">
-          {/* Session Expired Special Alert Box */}
-          {isSessionExpired && (
-            <div className="bg-midnight-950/80 border border-midnight-700 rounded-xl p-4 text-center space-y-1.5 animate-in fade-in duration-200">
-              <h3 className="text-sm md:text-base font-bold text-white">
-                Session expired, please re-enter your PIN to resume
-              </h3>
-              <p className="text-xs text-slate-300 font-mono">
-                Workspace: {expiredSessionMeta?.tenantId || loginTenantId || lastKnown?.tenantId} • User: @{expiredSessionMeta?.username || loginUsername || lastKnown?.lastUsername}
-              </p>
-            </div>
-          )}
-
           {errorMsg && (
             <div className="bg-rose-950/40 border border-rose-500/30 text-rose-300 px-4 py-3 rounded-xl text-xs font-semibold flex items-start gap-2.5">
               <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
@@ -217,33 +200,53 @@ export function WorkspaceAuthGate() {
             </div>
           )}
 
-          {mode === 'login' || isSessionExpired ? (
+          {mode === 'login' ? (
             <form onSubmit={handleLogin} className="space-y-4">
-              {!isSessionExpired && knownWorkspaces.length > 0 && (
+              {knownWorkspaces.length > 0 && (
                 <div className="space-y-2">
-                  <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                    Recent Church Workspaces on This Device
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      Recent Church Workspaces on This Device
+                    </label>
+                    {(loginChurchName || selectedKnownTenantId || loginUsername) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedKnownTenantId('');
+                          setLoginChurchName('');
+                          setLoginUsername('');
+                          setLoginPin('');
+                          setNeedsChurchDisambiguation(false);
+                          setErrorMsg('');
+                        }}
+                        className="text-[10px] font-semibold text-gold-400 hover:text-gold-300 underline cursor-pointer"
+                      >
+                        Switch Account / Clear
+                      </button>
+                    )}
+                  </div>
                   <div className="flex flex-wrap gap-2">
                     {knownWorkspaces.map((w) => (
                       <button
                         key={w.tenantId}
                         type="button"
                         onClick={() => {
-                          setLoginTenantId(w.tenantId);
+                          setSelectedKnownTenantId(w.tenantId);
+                          setLoginChurchName(w.churchName);
                           setLoginUsername(w.lastUsername);
                           setLoginPin('');
+                          setNeedsChurchDisambiguation(false);
                           setErrorMsg('');
                         }}
                         className={`px-3 py-1.5 rounded-lg border text-left transition cursor-pointer ${
-                          loginTenantId === w.tenantId
+                          selectedKnownTenantId === w.tenantId
                             ? 'bg-gold-500/15 border-gold-500/40 text-gold-300'
                             : 'bg-midnight-950 border-midnight-800 text-slate-400 hover:text-slate-200'
                         }`}
                       >
                         <div className="text-[11px] font-bold leading-tight">{w.churchName}</div>
                         <div className="text-[9px] font-mono text-slate-500 mt-0.5">
-                          {w.tenantId} • @{w.lastUsername}
+                          @{w.lastUsername}
                         </div>
                       </button>
                     ))}
@@ -251,45 +254,70 @@ export function WorkspaceAuthGate() {
                 </div>
               )}
 
-              {!isSessionExpired && (
-                <div>
-                  <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                    Church Workspace ID *
+              <div>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                    Church Name {needsChurchDisambiguation ? '*' : '(Optional — Auto-Detected)'}
                   </label>
-                  <div className="relative">
-                    <Building2 className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
-                    <input
-                      required
-                      type="text"
-                      value={loginTenantId}
-                      onChange={(e) => setLoginTenantId(e.target.value.toUpperCase())}
-                      placeholder="e.g. CMP-7K9M2P"
-                      className="w-full bg-midnight-950 border border-midnight-700 rounded-lg pl-9 pr-3 py-2.5 text-sm font-mono uppercase text-slate-100 focus:outline-none focus:ring-1 focus:ring-gold-500"
-                    />
-                  </div>
+                  {loginChurchName && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLoginChurchName('');
+                        setSelectedKnownTenantId('');
+                      }}
+                      className="text-[10px] text-slate-400 hover:text-slate-200 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
                 </div>
-              )}
+                <div className="relative">
+                  <Building2 className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    required={needsChurchDisambiguation}
+                    type="text"
+                    value={loginChurchName}
+                    onChange={(e) => {
+                      setLoginChurchName(e.target.value);
+                      setSelectedKnownTenantId('');
+                    }}
+                    placeholder="Leave blank to auto-detect, or enter Church Name"
+                    className={`w-full bg-midnight-950 border rounded-lg pl-9 pr-3 py-2.5 text-sm text-slate-100 focus:outline-none focus:ring-1 focus:ring-gold-500 ${
+                      needsChurchDisambiguation ? 'border-amber-500/60 ring-1 ring-amber-500/40' : 'border-midnight-700'
+                    }`}
+                  />
+                </div>
+                <p className="text-[10px] text-slate-500 mt-1">
+                  Enter your Username &amp; PIN below to connect straight to your church, or type your Church Name for quick lookup.
+                </p>
+              </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                {!isSessionExpired && (
-                  <div>
-                    <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                      Username *
-                    </label>
-                    <input
-                      required
-                      type="text"
-                      autoComplete="username"
-                      value={loginUsername}
-                      onChange={(e) => setLoginUsername(e.target.value.toLowerCase())}
-                      placeholder="e.g. elder.mbeki"
-                      className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2.5 text-sm text-slate-100 focus:outline-none focus:ring-1 focus:ring-gold-500"
-                    />
-                  </div>
-                )}
-                <div className={isSessionExpired ? 'sm:col-span-2' : ''}>
+                <div>
                   <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                    {isSessionExpired ? 'Enter 4-Digit Account PIN *' : '4-Digit PIN *'}
+                    Username *
+                  </label>
+                  <input
+                    required
+                    type="text"
+                    autoComplete="username"
+                    value={loginUsername}
+                    onChange={(e) => {
+                      const nextVal = e.target.value.toLowerCase();
+                      setLoginUsername(nextVal);
+                      // Clear pinned workspace ID if switching to another user on the same device
+                      if (lastKnown && nextVal.trim() !== lastKnown.lastUsername) {
+                        setSelectedKnownTenantId('');
+                      }
+                    }}
+                    placeholder="e.g. elder.mbeki"
+                    className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2.5 text-sm text-slate-100 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
+                    4-Digit PIN *
                   </label>
                   <div className="relative">
                     <KeyRound className="w-4 h-4 text-gold-500 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -313,7 +341,7 @@ export function WorkspaceAuthGate() {
                 disabled={submitting}
                 className="w-full bg-gradient-to-r from-gold-500 to-gold-600 hover:from-gold-400 hover:to-gold-500 disabled:opacity-50 text-midnight-950 font-black py-3 rounded-xl text-xs uppercase tracking-wider transition shadow-lg flex items-center justify-center gap-2 cursor-pointer"
               >
-                <span>{submitting ? 'Authenticating & Syncing...' : (isSessionExpired ? 'Resume Session' : 'Access Church Workspace')}</span>
+                <span>{submitting ? 'Authenticating & Syncing...' : 'Access Church Workspace'}</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             </form>
@@ -502,20 +530,18 @@ export function WorkspaceAuthGate() {
           )}
 
           {/* Offline Sandbox Fallback */}
-          {!isSessionExpired && (
-            <div className="pt-4 border-t border-midnight-800 flex flex-col sm:flex-row items-center justify-between gap-3">
-              <span className="text-[11px] text-slate-500">
-                Need quick offline access without cloud sync?
-              </span>
-              <button
-                type="button"
-                onClick={enterLocalSandbox}
-                className="text-[11px] font-bold text-slate-400 hover:text-gold-400 underline underline-offset-4 transition cursor-pointer"
-              >
-                Open Local Offline Sandbox →
-              </button>
-            </div>
-          )}
+          <div className="pt-4 border-t border-midnight-800 flex flex-col sm:flex-row items-center justify-between gap-3">
+            <span className="text-[11px] text-slate-500">
+              Need quick offline access without cloud sync?
+            </span>
+            <button
+              type="button"
+              onClick={enterLocalSandbox}
+              className="text-[11px] font-bold text-slate-400 hover:text-gold-400 underline underline-offset-4 transition cursor-pointer"
+            >
+              Open Local Offline Sandbox →
+            </button>
+          </div>
           {/* Legal Links inside card footer */}
           <div className="pt-3 border-t border-midnight-800/70 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
             <span>By continuing, you agree to our church governance terms.</span>

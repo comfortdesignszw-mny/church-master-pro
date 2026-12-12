@@ -10,7 +10,7 @@ import { useAuth } from "@/lib/auth";
 import {
   Download, Menu, Moon, Sun, Sparkles,
   Search, Users, Calendar, Coins, X, Cloud, CloudOff,
-  RefreshCw, LogOut, AlertCircle, Bell, BellRing, Volume2, VolumeX, CheckCheck, Trash2, BookOpen, Gift, Check, ArrowUpRight
+  RefreshCw, LogOut, AlertCircle, Bell, BellRing, Volume2, VolumeX, CheckCheck, Trash2, BookOpen, Gift, Check, ArrowUpRight, Megaphone
 } from "lucide-react";
 import {
   dispatchPushNotification,
@@ -86,6 +86,7 @@ function AuthenticatedShell() {
   const membersList = useLiveQuery(() => db.members.toArray(), [tenant?.id]) || [];
   const eventsList = useLiveQuery(() => db.events.toArray(), [tenant?.id]) || [];
   const transactionsList = useLiveQuery(() => db.transactions.toArray(), [tenant?.id]) || [];
+  const noticesList = useLiveQuery(() => db.church_notices.toArray(), [tenant?.id]) || [];
   const eventsSignature = eventsList.map(e => `${e.id}:${e.date}:${e.time || ''}:${e.reminderSet !== false}`).join('|');
 
   // Reset and collapse dropdowns on click-away mousedown or Escape key
@@ -151,10 +152,10 @@ function AuthenticatedShell() {
     localStorage.setItem('cm_theme', theme);
   }, [theme]);
 
-  // Compute live search results across three database stores
+  // Compute live search results across database stores
   const searchResults = (() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return { members: [], events: [], transactions: [] };
+    if (!q) return { members: [], events: [], transactions: [], notices: [] };
 
     const matchedMembers = membersList.filter(m =>
       m.fullName.toLowerCase().includes(q) ||
@@ -175,14 +176,25 @@ function AuthenticatedShell() {
       String(t.amount).includes(q)
     ).slice(0, 5);
 
+    const matchedNotices = noticesList.filter(n =>
+      n.heading.toLowerCase().includes(q) ||
+      n.body.toLowerCase().includes(q) ||
+      n.authorName.toLowerCase().includes(q)
+    ).slice(0, 5);
+
     return {
       members: matchedMembers,
       events: matchedEvents,
       transactions: matchedTransactions,
+      notices: matchedNotices,
     };
   })();
 
-  const totalResultsCount = searchResults.members.length + searchResults.events.length + searchResults.transactions.length;
+  const totalResultsCount =
+    searchResults.members.length +
+    searchResults.events.length +
+    searchResults.transactions.length +
+    searchResults.notices.length;
 
   // Check for upcoming event reminders and birthdays every minute while the app is open
   useEffect(() => {
@@ -422,7 +434,7 @@ function AuthenticatedShell() {
                   setShowSearchResults(true);
                 }}
                 onFocus={() => setShowSearchResults(true)}
-                placeholder="Search members, events, or budgets..."
+                placeholder="Search members, events, notices, or ledger..."
                 className="w-full bg-midnight-950/60 border border-midnight-800 rounded-lg pl-9 pr-8 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:outline-none focus:ring-1 focus:ring-gold-500/55 transition-all font-medium"
               />
               {searchQuery && (
@@ -537,6 +549,33 @@ function AuthenticatedShell() {
                         </div>
                       </div>
                     )}
+
+                    {searchResults.notices.length > 0 && (
+                      <div className="border-t border-midnight-850/45 pt-2 space-y-1 text-left">
+                        <span className="px-2.5 py-1 text-[10px] font-black uppercase text-gold-500/85 tracking-widest font-mono flex items-center gap-1.5">
+                          <Megaphone className="w-3.5 h-3.5 text-gold-500" />
+                          <span>Notices Matched ({searchResults.notices.length})</span>
+                        </span>
+                        <div className="space-y-0.5">
+                          {searchResults.notices.map(n => (
+                            <button
+                              key={n.syncId}
+                              onClick={() => {
+                                setShowSearchResults(false);
+                                setSearchQuery("");
+                                navigate(`/notices`);
+                              }}
+                              className="w-full text-left px-2.5 py-1.5 hover:bg-midnight-950 rounded-lg transition-colors flex justify-between items-center gap-2"
+                            >
+                              <div className="min-w-0">
+                                <p className="text-xs font-bold text-slate-200 truncate">{n.heading}</p>
+                                <p className="text-[10px] text-slate-500 truncate">By {n.authorName}</p>
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -547,7 +586,7 @@ function AuthenticatedShell() {
             {/* Cloud Sync Indicator / Manual Trigger */}
             {!isLocalSandbox && (
               <button
-                onClick={() => void syncNow()}
+                onClick={() => void syncNow({ forceFull: true })}
                 disabled={syncState.status === 'syncing'}
                 title={
                   syncState.errorMessage
@@ -814,7 +853,7 @@ function AuthenticatedShell() {
               {pushPerm !== 'granted' && pushPerm !== 'unsupported' && (
                 <div className="px-4 py-2.5 bg-gold-500/10 border-b border-gold-500/20 flex items-center justify-between gap-2 shrink-0">
                   <span className="text-[11px] text-gold-300 font-medium leading-snug">
-                    Enable browser push alerts for events, Bible study &amp; birthdays.
+                    Enable browser push alerts for notices, events, Bible study &amp; birthdays.
                   </span>
                   <button
                     type="button"
@@ -849,7 +888,7 @@ function AuthenticatedShell() {
                       {alertsFilter === 'unread' ? 'No unread notifications' : 'No notifications yet'}
                     </p>
                     <p className="text-[11px] text-slate-500 max-w-xs mx-auto leading-relaxed">
-                      Event 24h &amp; start-date reminders, Bible study prompts, and member birthday alerts will appear here.
+                      Church notices, event 24h &amp; start-date reminders, Bible study prompts, and member birthday alerts will appear here.
                     </p>
                   </div>
                 ) : (
@@ -868,7 +907,9 @@ function AuthenticatedShell() {
                       }`}
                     >
                       <div className="w-8 h-8 rounded-lg bg-midnight-950 border border-midnight-800 flex items-center justify-center shrink-0 mt-0.5">
-                        {item.category === 'bible' ? (
+                        {item.category === 'notice' ? (
+                          <Megaphone className="w-4 h-4 text-amber-400" />
+                        ) : item.category === 'bible' ? (
                           <BookOpen className="w-4 h-4 text-gold-400" />
                         ) : item.category === 'event' ? (
                           <Calendar className="w-4 h-4 text-blue-400" />

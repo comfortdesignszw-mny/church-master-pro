@@ -4,9 +4,18 @@ import {
   switchActiveDatabase,
   setOutboxChangeListener,
   getTenantDatabase,
-  migrateLegacyDataIntoActiveDb
+  migrateLegacyDataIntoActiveDb,
+  type ChurchNotice,
+  type NoticeReply,
+  type SyncTableName
 } from '@/db';
-import { runCloudSync, type SyncStatusState } from '@/lib/sync';
+import { fetchWithRetry } from '@/lib/api';
+import { dispatchPushNotification } from '@/lib/notifications';
+import {
+  runCloudSync,
+  SYNC_BROADCAST_CHANNEL,
+  type SyncStatusState
+} from '@/lib/sync';
 
 export type UserRole = 'admin' | 'secretary' | 'finance_secretary' | 'accountant' | 'standard';
 
@@ -55,9 +64,51 @@ export interface RolePermissions {
   canWriteEvents: boolean;
   canWriteAccounting: boolean;
   canWriteBibleStudy: boolean;
+  canWriteNotices: boolean;
   canWipeDatabase: boolean;
   canRestoreBackup: boolean;
   roleLabel: string;
+}
+
+export function getAllowedSyncTablesForRole(role: UserRole): SyncTableName[] {
+  if (role === 'admin') {
+    return [
+      'settings_church',
+      'settings_personal',
+      'members',
+      'events',
+      'transactions',
+      'bible_interactions',
+      'study_notes',
+      'study_topics',
+      'reading_progress',
+      'bible_versions',
+      'church_notices',
+      'notice_replies'
+    ];
+  }
+  if (role === 'secretary') {
+    return [
+      'settings_church',
+      'settings_personal',
+      'members',
+      'events',
+      'bible_interactions',
+      'study_notes',
+      'study_topics',
+      'reading_progress',
+      'bible_versions',
+      'church_notices',
+      'notice_replies'
+    ];
+  }
+  if (role === 'finance_secretary') {
+    return ['settings_personal', 'events', 'transactions', 'bible_versions', 'church_notices', 'notice_replies'];
+  }
+  if (role === 'accountant') {
+    return ['settings_personal', 'transactions', 'bible_versions', 'notice_replies'];
+  }
+  return ['settings_personal', 'bible_versions', 'notice_replies'];
 }
 
 export function getRolePermissions(role: UserRole): RolePermissions {
@@ -71,6 +122,7 @@ export function getRolePermissions(role: UserRole): RolePermissions {
         canWriteEvents: true,
         canWriteAccounting: true,
         canWriteBibleStudy: true,
+        canWriteNotices: true,
         canWipeDatabase: true,
         canRestoreBackup: true,
         roleLabel: 'Church Admin'
@@ -84,6 +136,7 @@ export function getRolePermissions(role: UserRole): RolePermissions {
         canWriteEvents: true,
         canWriteAccounting: false,
         canWriteBibleStudy: true,
+        canWriteNotices: true,
         canWipeDatabase: false,
         canRestoreBackup: false,
         roleLabel: 'Secretary'
@@ -97,6 +150,7 @@ export function getRolePermissions(role: UserRole): RolePermissions {
         canWriteEvents: true,
         canWriteAccounting: true,
         canWriteBibleStudy: false,
+        canWriteNotices: true,
         canWipeDatabase: false,
         canRestoreBackup: false,
         roleLabel: 'Finance Secretary'
@@ -110,6 +164,7 @@ export function getRolePermissions(role: UserRole): RolePermissions {
         canWriteEvents: false,
         canWriteAccounting: true,
         canWriteBibleStudy: false,
+        canWriteNotices: false,
         canWipeDatabase: false,
         canRestoreBackup: false,
         roleLabel: 'Treasurer'
@@ -124,6 +179,7 @@ export function getRolePermissions(role: UserRole): RolePermissions {
         canWriteEvents: false,
         canWriteAccounting: false,
         canWriteBibleStudy: false,
+        canWriteNotices: false,
         canWipeDatabase: false,
         canRestoreBackup: false,
         roleLabel: 'Standard Member (Read-Only)'
@@ -315,10 +371,12 @@ interface AuthContextValue {
     migrateLegacyData?: boolean;
   }) => Promise<{ ok: boolean; error?: string }>;
   loginToWorkspace: (params: {
-    tenantId: string;
+    tenantId?: string;
+    churchName?: string;
+    workspace?: string;
     username: string;
     pin: string;
-  }) => Promise<{ ok: boolean; error?: string }>;
+  }) => Promise<{ ok: boolean; error?: string; requiresChurchName?: boolean }>;
   reauthenticateExpiredSession: (pin: string) => Promise<{ ok: boolean; error?: string }>;
   enterLocalSandbox: () => void;
   logout: () => void;
@@ -330,25 +388,21 @@ interface AuthContextValue {
   }) => Promise<{ ok: boolean; error?: string }>;
   updateActiveUserProfile: (partial: Partial<WorkspaceUser>) => void;
   updateActiveTenantProfile: (partial: Partial<WorkspaceTenant>) => void;
-  syncNow: () => Promise<void>;
+  syncNow: (options?: { forceFull?: boolean }) => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const stored = loadStoredSession();
-  const SIXTY_MINUTES_MS = 60 * 60 * 1000;
-  const isExpired = stored ? (Date.now() - stored.lastActiveAt > SIXTY_MINUTES_MS) : false;
 
-  const [user, setUser] = useState<WorkspaceUser | null>(isExpired ? null : (stored?.user || null));
-  const [tenant, setTenant] = useState<WorkspaceTenant | null>(isExpired ? null : (stored?.tenant || null));
-  const [isSessionExpired, setIsSessionExpired] = useState<boolean>(isExpired);
-  const [expiredSessionMeta, setExpiredSessionMeta] = useState<{ tenantId: string; username: string; fullName: string } | null>(
-    isExpired && stored ? { tenantId: stored.tenant.id, username: stored.user.username, fullName: stored.user.fullName } : null
-  );
+  const [user, setUser] = useState<WorkspaceUser | null>(() => stored?.user || null);
+  const [tenant, setTenant] = useState<WorkspaceTenant | null>(() => stored?.tenant || null);
+  const [isSessionExpired, setIsSessionExpired] = useState<boolean>(false);
+  const [expiredSessionMeta, setExpiredSessionMeta] = useState<{ tenantId: string; username: string; fullName: string } | null>(null);
 
   const [isOfflineSession, setIsOfflineSession] = useState(false);
-  const [isLocalSandbox, setIsLocalSandbox] = useState(() => Boolean(!isExpired && stored?.tenant?.id === 'LOCAL-SANDBOX'));
+  const [isLocalSandbox, setIsLocalSandbox] = useState(() => Boolean(stored?.tenant?.id === 'LOCAL-SANDBOX'));
   const [needsServerReauth, setNeedsServerReauth] = useState(false);
   const [knownWorkspaces, setKnownWorkspaces] = useState<KnownWorkspaceMeta[]>(() => loadKnownWorkspaces());
 
@@ -364,6 +418,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   userRef.current = user;
   tenantRef.current = tenant;
 
+  const needsServerReauthRef = useRef(needsServerReauth);
+  needsServerReauthRef.current = needsServerReauth;
+
   const markServerReauthNeeded = useCallback((needed = true) => {
     if (needed) {
       inMemoryBearerToken = null;
@@ -371,34 +428,30 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setNeedsServerReauth(needed);
   }, []);
 
-  // Initialize active DB & restore server session token from HttpOnly cookie if active session exists
+  // Initialize active DB & keep 30-day rolling server session active automatically without timeout lockouts
   useEffect(() => {
-    if (isExpired) {
-      fetch('/api/auth/logout', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'X-Requested-With': 'XMLHttpRequest' }
-      }).catch(() => {});
-      return;
-    }
-
     if (stored) {
       if (stored.tenant.id === 'LOCAL-SANDBOX') {
         switchActiveDatabase(null);
       } else {
         switchActiveDatabase(stored.tenant.id);
         if (navigator.onLine) {
-          fetch('/api/auth/me', {
+          fetchWithRetry('/api/auth/me', {
             credentials: 'include',
             headers: {
               'X-Requested-With': 'XMLHttpRequest',
               ...(inMemoryBearerToken ? { Authorization: `Bearer ${inMemoryBearerToken}` } : {})
             }
-          })
+          }, { maxAttempts: 3, baseDelayMs: 500 })
             .then(async (res) => {
               if (res.status === 401) {
                 inMemoryBearerToken = null;
                 setNeedsServerReauth(true);
+                setSyncState(prev => ({
+                  ...prev,
+                  status: 'error',
+                  errorMessage: 'Session verification required (401). Sign in or re-enter your PIN.'
+                }));
                 return;
               }
               if (!res.ok) return;
@@ -406,6 +459,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               if (data?.token && data?.user && data?.tenant) {
                 inMemoryBearerToken = data.token;
                 setNeedsServerReauth(false);
+                setIsOfflineSession(false);
                 setUser(data.user);
                 setTenant(data.tenant);
                 userRef.current = data.user;
@@ -413,7 +467,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 saveStoredSession(data.user, data.tenant);
                 setTimeout(() => {
                   void syncNow();
-                }, 50);
+                }, 40);
               }
             })
             .catch(() => {});
@@ -429,15 +483,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         saveStoredSession(userRef.current, tenantRef.current);
       }
     };
+    const handleVisibilityActivity = () => {
+      if (!document.hidden) updateActivity();
+    };
 
     window.addEventListener('mousemove', updateActivity);
     window.addEventListener('keydown', updateActivity);
     window.addEventListener('click', updateActivity);
     window.addEventListener('scroll', updateActivity);
     window.addEventListener('touchstart', updateActivity);
-    document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) updateActivity();
-    });
+    document.addEventListener('visibilitychange', handleVisibilityActivity);
 
     const interval = setInterval(updateActivity, 30000);
 
@@ -447,6 +502,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener('click', updateActivity);
       window.removeEventListener('scroll', updateActivity);
       window.removeEventListener('touchstart', updateActivity);
+      document.removeEventListener('visibilitychange', handleVisibilityActivity);
       clearInterval(interval);
     };
   }, []);
@@ -468,15 +524,67 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const syncNow = useCallback(async () => {
+  const handleNewRemoteNotices = useCallback((notices: ChurchNotice[]) => {
     const activeTenant = tenantRef.current;
-    if (!activeTenant || activeTenant.id === 'LOCAL-SANDBOX') {
-      if (activeTenant) await refreshPendingCount(activeTenant.id);
+    const activeUser = userRef.current;
+    if (!activeTenant) return;
+    const seedKey = `cm_notices_seeded_${activeTenant.id}`;
+    const wasSeeded = localStorage.getItem(seedKey) === '1';
+    if (!wasSeeded) {
+      localStorage.setItem(seedKey, '1');
       return;
     }
-    const token = inMemoryBearerToken || '';
-    if (!token && !navigator.onLine) {
-      await refreshPendingCount(activeTenant.id);
+
+    const myId = activeUser?.id || '';
+    const myUsername = (activeUser?.username || '').toLowerCase();
+    for (const notice of notices.slice(0, 5)) {
+      const isTagged = notice.taggedUsers?.some(
+        t => (t.userId && t.userId === myId) || (t.username && t.username.toLowerCase() === myUsername)
+      );
+      const preview = notice.body.length > 110 ? `${notice.body.slice(0, 107)}...` : notice.body;
+      void dispatchPushNotification({
+        tenantId: activeTenant.id,
+        title: isTagged ? `Tagged in Notice: ${notice.heading}` : `Church Notice: ${notice.heading}`,
+        body: `${notice.authorName}: ${preview}`,
+        category: 'notice',
+        route: '/notices',
+        tag: `notice-push-${activeTenant.id}-${notice.syncId}`
+      });
+    }
+  }, []);
+
+  const handleNewRemoteReplies = useCallback((replies: NoticeReply[]) => {
+    const activeTenant = tenantRef.current;
+    const activeUser = userRef.current;
+    if (!activeTenant || !activeUser) return;
+    const seedKey = `cm_notices_seeded_${activeTenant.id}`;
+    if (localStorage.getItem(seedKey) !== '1') return;
+
+    const myId = activeUser.id;
+    const myUsername = activeUser.username.toLowerCase();
+    for (const reply of replies.slice(0, 5)) {
+      if (reply.authorUserId === myId) continue;
+      const isTagged = reply.taggedUsers?.some(
+        t => (t.userId && t.userId === myId) || (t.username && t.username.toLowerCase() === myUsername)
+      );
+      if (!isTagged) continue;
+      const preview = reply.body.length > 100 ? `${reply.body.slice(0, 97)}...` : reply.body;
+      void dispatchPushNotification({
+        tenantId: activeTenant.id,
+        title: `${reply.authorName} mentioned you`,
+        body: preview,
+        category: 'notice',
+        route: '/notices',
+        tag: `notice-reply-tag-${activeTenant.id}-${reply.syncId}`
+      });
+    }
+  }, []);
+
+  const syncNow = useCallback(async (options?: { forceFull?: boolean }) => {
+    const activeTenant = tenantRef.current;
+    const activeUser = userRef.current;
+    if (!activeTenant || activeTenant.id === 'LOCAL-SANDBOX') {
+      if (activeTenant) await refreshPendingCount(activeTenant.id);
       return;
     }
 
@@ -486,13 +594,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
+    const token = inMemoryBearerToken || '';
+    const allowedTables = activeUser ? getAllowedSyncTablesForRole(activeUser.role) : undefined;
+    const seedKey = `cm_notices_seeded_${activeTenant.id}`;
+
     setSyncState(prev => ({ ...prev, status: 'syncing', errorMessage: null }));
     const res = await runCloudSync({
       tenantId: activeTenant.id,
       token,
+      forceFull: Boolean(options?.forceFull),
+      allowedTables,
+      currentUserId: activeUser?.id,
+      isAdmin: activeUser?.role === 'admin',
+      onNewRemoteNotices: handleNewRemoteNotices,
+      onNewRemoteReplies: handleNewRemoteReplies,
       onServerProfileUpdate: (serverTenant, serverUser) => {
         setTenant(serverTenant);
         setUser(serverUser);
+        tenantRef.current = serverTenant;
+        userRef.current = serverUser;
         saveStoredSession(serverUser, serverTenant);
         setKnownWorkspaces(
           saveKnownWorkspace({
@@ -506,6 +626,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     });
 
     if (res.ok) {
+      if (localStorage.getItem(seedKey) !== '1') {
+        localStorage.setItem(seedKey, '1');
+      }
+      setIsOfflineSession(false);
       setNeedsServerReauth(false);
       setSyncState({
         status: 'synced',
@@ -525,19 +649,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         errorMessage: res.error || 'Sync failed'
       }));
     }
-  }, [refreshPendingCount]);
+  }, [refreshPendingCount, handleNewRemoteNotices, handleNewRemoteReplies]);
 
+  // Push queued local mutations quickly (works via Bearer token OR HttpOnly cookie)
   useEffect(() => {
     let syncTimer: ReturnType<typeof setTimeout> | null = null;
     setOutboxChangeListener(() => {
-      if (tenantRef.current) {
-        void refreshPendingCount(tenantRef.current.id);
-      }
-      if (inMemoryBearerToken && tenantRef.current && navigator.onLine) {
+      const activeTenant = tenantRef.current;
+      if (!activeTenant || activeTenant.id === 'LOCAL-SANDBOX') return;
+      void refreshPendingCount(activeTenant.id);
+      if (navigator.onLine && !needsServerReauthRef.current) {
         if (syncTimer) clearTimeout(syncTimer);
         syncTimer = setTimeout(() => {
           void syncNow();
-        }, 600);
+        }, 450);
       }
     });
 
@@ -547,38 +672,99 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, [refreshPendingCount, syncNow]);
 
+  // Multi-device live two-way sync: initial pull, 10s poll, online/focus/visibility, BroadcastChannel, and SSE
   useEffect(() => {
-    if (!tenant || !inMemoryBearerToken) return;
+    if (!tenant || tenant.id === 'LOCAL-SANDBOX' || needsServerReauth) return;
 
-    const handleOnline = () => {
-      void syncNow();
+    const tenantId = tenant.id;
+    let sse: EventSource | null = null;
+    let sseErrors = 0;
+    let sseDebounce: ReturnType<typeof setTimeout> | null = null;
+    let channel: BroadcastChannel | null = null;
+
+    const triggerDebouncedSync = (delayMs = 250) => {
+      if (!navigator.onLine || needsServerReauthRef.current) return;
+      if (sseDebounce) clearTimeout(sseDebounce);
+      sseDebounce = setTimeout(() => {
+        void syncNow();
+      }, delayMs);
     };
+
+    const handleOnline = () => triggerDebouncedSync(150);
     const handleOffline = () => {
-      setSyncState(prev => ({ ...prev, status: 'offline' }));
+      setSyncState(prev => ({ ...prev, status: 'offline', errorMessage: 'Device is offline. Changes queued locally.' }));
+    };
+    const handleFocus = () => triggerDebouncedSync(200);
+    const handleVisibility = () => {
+      if (!document.hidden) triggerDebouncedSync(200);
     };
 
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    // Cross-tab instant synchronization within the same browser
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        channel = new BroadcastChannel(SYNC_BROADCAST_CHANNEL);
+        channel.onmessage = (event) => {
+          if (event.data?.tenantId === tenantId) {
+            triggerDebouncedSync(180);
+          }
+        };
+      }
+    } catch {
+      channel = null;
+    }
+
+    // Opportunistic tenant-scoped SSE stream for near-instant multi-device updates
+    try {
+      if (typeof EventSource !== 'undefined' && navigator.onLine) {
+        sse = new EventSource('/api/sync/stream', { withCredentials: true });
+        sse.addEventListener('connected', () => {
+          sseErrors = 0;
+        });
+        sse.addEventListener('sync', () => {
+          triggerDebouncedSync(200);
+        });
+        sse.onerror = () => {
+          sseErrors++;
+          // Stop SSE cleanly when cookies are unavailable (e.g. embedded preview) or on stateless edge hosts
+          if (sseErrors >= 2 && sse) {
+            sse.close();
+            sse = null;
+          }
+        };
+      }
+    } catch {
+      sse = null;
+    }
 
     const interval = setInterval(() => {
-      if (navigator.onLine && inMemoryBearerToken && tenantRef.current) {
+      if (navigator.onLine && !document.hidden && !needsServerReauthRef.current && tenantRef.current?.id === tenantId) {
         void syncNow();
       }
-    }, 15000);
+    }, 10000);
 
     return () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
       clearInterval(interval);
+      if (sseDebounce) clearTimeout(sseDebounce);
+      if (sse) sse.close();
+      if (channel) channel.close();
     };
-  }, [tenant, syncNow]);
+  }, [tenant?.id, needsServerReauth, syncNow]);
 
   const createWorkspace: AuthContextValue['createWorkspace'] = async (params) => {
     if (!navigator.onLine) {
       return { ok: false, error: 'Internet connection is required to register a new Church Workspace on the cloud server.' };
     }
     try {
-      const res = await fetch('/api/auth/create-workspace', {
+      const res = await fetchWithRetry('/api/auth/create-workspace', {
         method: 'POST',
         credentials: 'include',
         headers: {
@@ -656,18 +842,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  const loginToWorkspace: AuthContextValue['loginToWorkspace'] = async ({ tenantId, username, pin }) => {
-    const cleanTenantId = tenantId.trim().toUpperCase();
+  const loginToWorkspace: AuthContextValue['loginToWorkspace'] = async ({ tenantId, churchName, workspace, username, pin }) => {
+    const cleanTenantId = String(tenantId || '').trim().toUpperCase();
+    const cleanChurchQuery = String(churchName ?? workspace ?? '').trim();
     const cleanUsername = username.trim().toLowerCase();
     const cleanPin = pin.trim();
 
-    if (!cleanTenantId || !cleanUsername || !/^\d{4}$/.test(cleanPin)) {
-      return { ok: false, error: 'Please enter a valid Workspace ID, username, and 4-digit PIN.' };
+    if (!cleanUsername || !/^\d{4}$/.test(cleanPin)) {
+      return { ok: false, error: 'Please enter a valid username and 4-digit PIN.' };
     }
 
     if (navigator.onLine) {
       try {
-        const res = await fetch('/api/auth/login', {
+        const res = await fetchWithRetry('/api/auth/login', {
           method: 'POST',
           credentials: 'include',
           headers: {
@@ -675,7 +862,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             'X-Requested-With': 'XMLHttpRequest'
           },
           body: JSON.stringify({
-            tenantId: cleanTenantId,
+            tenantId: cleanTenantId || undefined,
+            churchName: cleanChurchQuery || undefined,
             username: cleanUsername,
             pin: cleanPin
           })
@@ -688,7 +876,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           }
           return {
             ok: false,
-            error: data?.error || (res.status === 401 ? 'Invalid Workspace ID, username, or PIN.' : `Authentication failed (HTTP ${res.status})`)
+            error:
+              data?.error ||
+              (res.status === 401
+                ? 'Invalid username, church name, or 4-digit PIN.'
+                : `Authentication failed (HTTP ${res.status})`),
+            requiresChurchName: Boolean(data?.requiresChurchName)
           };
         }
         if (!data?.token || !data?.tenant || !data?.user) {
@@ -733,15 +926,37 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         userRef.current = loggedUser;
         saveStoredSession(loggedUser, loggedTenant);
 
-        await syncNow();
+        await syncNow({ forceFull: true });
         return { ok: true };
       } catch {
         // Fall through to offline check
       }
     }
 
-    const offlineRecord = await offlineAuthDb.offline_accounts.get(`${cleanTenantId}:${cleanUsername}`);
-    if (!offlineRecord) {
+    // Offline authentication fallback: match by explicit tenantId, Church Name, or auto-detect via username + PIN
+    let candidateOfflineAccounts = await offlineAuthDb.offline_accounts
+      .where('username')
+      .equals(cleanUsername)
+      .toArray();
+
+    const workspaceFilter = cleanTenantId || cleanChurchQuery;
+    if (workspaceFilter) {
+      const upperFilter = workspaceFilter.toUpperCase();
+      const lowerFilter = workspaceFilter.replace(/\s+/g, ' ').trim().toLowerCase();
+      const exactFiltered = candidateOfflineAccounts.filter(
+        (rec) =>
+          rec.tenantId.toUpperCase() === upperFilter ||
+          rec.tenantName.replace(/\s+/g, ' ').trim().toLowerCase() === lowerFilter
+      );
+      candidateOfflineAccounts =
+        exactFiltered.length > 0
+          ? exactFiltered
+          : candidateOfflineAccounts.filter((rec) =>
+              rec.tenantName.replace(/\s+/g, ' ').trim().toLowerCase().includes(lowerFilter)
+            );
+    }
+
+    if (candidateOfflineAccounts.length === 0) {
       return {
         ok: false,
         error: navigator.onLine
@@ -750,11 +965,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       };
     }
 
-    const validOffline = await verifyOfflinePinVerifier(cleanPin, offlineRecord.pinVerifier);
-    if (!validOffline) {
+    const verifiedOffline: OfflineAccountRecord[] = [];
+    for (const rec of candidateOfflineAccounts) {
+      if (await verifyOfflinePinVerifier(cleanPin, rec.pinVerifier)) {
+        verifiedOffline.push(rec);
+      }
+    }
+
+    if (verifiedOffline.length === 0) {
       return { ok: false, error: 'Invalid 4-digit PIN.' };
     }
 
+    if (verifiedOffline.length > 1) {
+      return {
+        ok: false,
+        requiresChurchName: true,
+        error: 'Multiple cached churches match this username and PIN. Please enter your Church Name above.'
+      };
+    }
+
+    const offlineRecord = verifiedOffline[0];
     inMemoryBearerToken = null;
     switchActiveDatabase(offlineRecord.tenantId);
 

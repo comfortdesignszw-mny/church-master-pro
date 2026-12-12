@@ -10,7 +10,9 @@ export type SyncTableName =
   | 'study_notes'
   | 'study_topics'
   | 'reading_progress'
-  | 'bible_versions';
+  | 'bible_versions'
+  | 'church_notices'
+  | 'notice_replies';
 
 export interface Member {
   id?: number;
@@ -138,6 +140,57 @@ export interface ReadingGroupProgress {
   lastUpdated: string;
 }
 
+export interface NoticeAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  kind: 'image' | 'document';
+  dataUrl: string;
+}
+
+export interface NoticeTaggedUser {
+  userId: string;
+  username: string;
+  fullName: string;
+}
+
+export interface ChurchNotice {
+  id?: number;
+  syncId: string;
+  heading: string;
+  body: string;
+  bannerImage: string;
+  attachments: NoticeAttachment[];
+  taggedUsers: NoticeTaggedUser[];
+  likes: string[];
+  authorUserId: string;
+  authorName: string;
+  authorRole: 'admin' | 'secretary' | 'finance_secretary' | 'accountant' | 'standard';
+  authorAvatar?: string;
+  createdAt: string;
+  editedAt?: string | null;
+  editedByUserId?: string | null;
+  editedByName?: string | null;
+  editedByRole?: 'admin' | 'secretary' | 'finance_secretary' | 'accountant' | 'standard' | null;
+  isAdminEdited: boolean;
+  updatedAt: string;
+}
+
+export interface NoticeReply {
+  id?: number;
+  syncId: string;
+  noticeSyncId: string;
+  body: string;
+  taggedUsers: NoticeTaggedUser[];
+  authorUserId: string;
+  authorName: string;
+  authorRole: 'admin' | 'secretary' | 'finance_secretary' | 'accountant' | 'standard';
+  authorAvatar?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface SyncOutboxItem {
   id?: number;
   table: SyncTableName;
@@ -164,6 +217,23 @@ export function isApplyingRemoteSync(): boolean {
 let outboxListener: (() => void) | null = null;
 export function setOutboxChangeListener(cb: (() => void) | null) {
   outboxListener = cb;
+}
+
+const inFlightEnqueues = new Set<Promise<void>>();
+
+function trackEnqueue(promise: Promise<void>) {
+  inFlightEnqueues.add(promise);
+  void promise.finally(() => {
+    inFlightEnqueues.delete(promise);
+  });
+}
+
+export async function flushPendingOutboxEnqueues(): Promise<void> {
+  // Yield one microtask so Dexie trans.on('complete') callbacks have registered their enqueue tasks
+  await Promise.resolve();
+  while (inFlightEnqueues.size > 0) {
+    await Promise.allSettled(Array.from(inFlightEnqueues));
+  }
 }
 
 async function enqueueOutboxItem(
@@ -244,6 +314,8 @@ export class ChurchMasterDatabase extends Dexie {
   study_notes!: Table<StudyNote, number>;
   study_topics!: Table<StudyTopic, number>;
   reading_progress!: Table<ReadingGroupProgress, number>;
+  church_notices!: Table<ChurchNotice, number>;
+  notice_replies!: Table<NoticeReply, number>;
   sync_outbox!: Table<SyncOutboxItem, number>;
   sync_meta!: Table<SyncMetadataItem, string>;
 
@@ -282,6 +354,12 @@ export class ChurchMasterDatabase extends Dexie {
       reading_progress: '++id, groupName, topicId, lastUpdated'
     });
 
+    // Drop legacy v2/v3 bible_versions store (which used non-autoincrement 'id')
+    // before recreating it with '++id' in v4, preventing Dexie UpgradeError on returning browsers.
+    this.version(3.5).stores({
+      bible_versions: null
+    });
+
     this.version(4).stores({
       members: '++id, syncId, fullName, position, gender, group, phone, email',
       events: '++id, syncId, name, venue, date, time, expectedContribution',
@@ -312,6 +390,23 @@ export class ChurchMasterDatabase extends Dexie {
       sync_meta: 'key'
     });
 
+    this.version(6).stores({
+      members: '++id, syncId, fullName, position, gender, group, phone, email',
+      events: '++id, syncId, name, venue, date, time, expectedContribution',
+      transactions: '++id, syncId, type, category, amount, eventId, memberId, date, notes',
+      settings_church: '++id, syncId, name, branch, district, province, phone, address, email, venue',
+      settings_personal: '++id, syncId, userId, name, phone, email, position',
+      bible_versions: '++id, syncId, versionId, versionAbbreviation',
+      bible_interactions: '++id, syncId, version, book, chapter, verse, type',
+      study_notes: '++id, syncId, title, updatedAt',
+      study_topics: '++id, syncId, title, category, createdAt',
+      reading_progress: '++id, syncId, groupName, topicId, lastUpdated',
+      church_notices: '++id, syncId, createdAt, updatedAt, authorUserId, isAdminEdited',
+      notice_replies: '++id, syncId, noticeSyncId, createdAt, updatedAt, authorUserId',
+      sync_outbox: '++id, [table+syncId], table, updatedAt',
+      sync_meta: 'key'
+    });
+
     const syncedTables: SyncTableName[] = [
       'members',
       'events',
@@ -322,7 +417,9 @@ export class ChurchMasterDatabase extends Dexie {
       'study_notes',
       'study_topics',
       'reading_progress',
-      'bible_versions'
+      'bible_versions',
+      'church_notices',
+      'notice_replies'
     ];
 
     for (const tableName of syncedTables) {
@@ -337,7 +434,7 @@ export class ChurchMasterDatabase extends Dexie {
 
         const snapshot = { ...obj };
         trans.on('complete', () => {
-          void enqueueOutboxItem(this, tableName, 'upsert', syncId, updatedAt, snapshot);
+          trackEnqueue(enqueueOutboxItem(this, tableName, 'upsert', syncId, updatedAt, snapshot));
         });
       });
 
@@ -348,7 +445,7 @@ export class ChurchMasterDatabase extends Dexie {
         const merged = { ...obj, ...mods, syncId, updatedAt };
 
         trans.on('complete', () => {
-          void enqueueOutboxItem(this, tableName, 'upsert', syncId, updatedAt, merged);
+          trackEnqueue(enqueueOutboxItem(this, tableName, 'upsert', syncId, updatedAt, merged));
         });
 
         return { syncId, updatedAt };
@@ -361,7 +458,7 @@ export class ChurchMasterDatabase extends Dexie {
         const updatedAt = new Date().toISOString();
 
         trans.on('complete', () => {
-          void enqueueOutboxItem(this, tableName, 'delete', syncId, updatedAt, {});
+          trackEnqueue(enqueueOutboxItem(this, tableName, 'delete', syncId, updatedAt, {}));
         });
       });
     }
@@ -486,3 +583,98 @@ export async function migrateLegacyDataIntoActiveDb(targetTenantId: string): Pro
 
   return migrated;
 }
+
+/**
+ * Ensures any pre-existing local IndexedDB rows missing syncIds (or created prior to reliable cloud sync)
+ * are assigned stable syncIds and queued once into sync_outbox for roles permitted to write each table.
+ */
+export async function backfillUnsyncedLocalRecords(
+  tenantId: string,
+  allowedTables: SyncTableName[],
+  options?: { force?: boolean; currentUserId?: string; isAdmin?: boolean }
+): Promise<number> {
+  const activeDb = getTenantDatabase(tenantId);
+  const doneMeta = await activeDb.sync_meta.get('initialBackfillDone_v3');
+  if (doneMeta?.value === '1' && !options?.force) {
+    return 0;
+  }
+
+  let queued = 0;
+  const now = new Date().toISOString();
+  const tableOrder: SyncTableName[] = [
+    'settings_church',
+    'settings_personal',
+    'members',
+    'events',
+    'study_topics',
+    'church_notices',
+    'transactions',
+    'reading_progress',
+    'study_notes',
+    'bible_interactions',
+    'notice_replies',
+    'bible_versions'
+  ].filter(t => allowedTables.includes(t as SyncTableName)) as SyncTableName[];
+
+  for (const tableName of tableOrder) {
+    const table = activeDb.table(tableName);
+    const rows = (await table.toArray()) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      if (
+        tableName === 'bible_versions' &&
+        String(row.versionAbbreviation || '').toUpperCase() === 'SEED'
+      ) {
+        continue;
+      }
+      if (
+        tableName === 'settings_personal' &&
+        !options?.isAdmin &&
+        options?.currentUserId &&
+        row.userId &&
+        String(row.userId) !== options.currentUserId
+      ) {
+        continue;
+      }
+      if (
+        (tableName === 'church_notices' || tableName === 'notice_replies') &&
+        !options?.isAdmin &&
+        options?.currentUserId &&
+        row.authorUserId &&
+        String(row.authorUserId) !== options.currentUserId
+      ) {
+        continue;
+      }
+
+      let syncId = typeof row.syncId === 'string' && row.syncId ? row.syncId : '';
+      const updatedAt = typeof row.updatedAt === 'string' && row.updatedAt ? row.updatedAt : now;
+      if (!syncId && row.id !== undefined) {
+        syncId =
+          tableName === 'bible_versions' && row.versionAbbreviation
+            ? `bible-${String(row.versionAbbreviation).toLowerCase()}`
+            : crypto.randomUUID();
+        setApplyingRemoteSync(true);
+        try {
+          await table.update(row.id, { syncId, updatedAt });
+        } finally {
+          setApplyingRemoteSync(false);
+        }
+        row.syncId = syncId;
+        row.updatedAt = updatedAt;
+      }
+      if (!syncId) continue;
+
+      const existingQueued = await activeDb.sync_outbox
+        .where('[table+syncId]')
+        .equals([tableName, syncId])
+        .count();
+      if (existingQueued === 0) {
+        await enqueueOutboxItem(activeDb, tableName, 'upsert', syncId, updatedAt, row);
+        queued++;
+      }
+    }
+  }
+
+  await activeDb.sync_meta.put({ key: 'initialBackfillDone_v3', value: '1' });
+  return queued;
+}
+

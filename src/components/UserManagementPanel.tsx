@@ -266,7 +266,7 @@ export function UserManagementPanel() {
       setShowCreateForm(false);
       setUsersList((prev) => [...prev.filter(u => u.id !== createdUser.id), createdUser]);
       setFeedback({
-        text: `Account @${createdUser.username} (${roleLabel}) synced to server! Share Workspace ID "${tenant?.id}" and initial PIN so they can sign in and set their secret PIN.`,
+        text: `Account @${createdUser.username} (${roleLabel}) synced to server! Share their username and initial PIN so they can sign in directly to ${tenant?.name || 'the church workspace'} and set their secret PIN.`,
         type: 'success'
       });
       await fetchUsers();
@@ -640,7 +640,7 @@ export function UserManagementPanel() {
                     {ROLE_OPTIONS.find((r) => r.value === role)?.summary}
                   </p>
                   <p className="text-[10px] text-gold-400/90">
-                    The new user will sign in with Workspace ID <span className="font-mono font-bold">{tenant?.id}</span>, their username, and this PIN — then be prompted to set their own secret PIN (or keep this PIN).
+                    The new user can sign in right away using just their <strong className="text-gold-300">Username</strong> and this <strong className="text-gold-300">4-digit PIN</strong> (or Church Name <span className="font-semibold">{tenant?.name}</span>) — no Workspace ID needed — then set their own secret PIN.
                   </p>
                 </div>
 

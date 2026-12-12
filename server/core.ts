@@ -13,7 +13,9 @@ export type SyncTableName =
   | 'study_notes'
   | 'study_topics'
   | 'reading_progress'
-  | 'bible_versions';
+  | 'bible_versions'
+  | 'church_notices'
+  | 'notice_replies';
 
 export interface D1PreparedStatementLike {
   bind(...values: unknown[]): D1PreparedStatementLike;
@@ -30,6 +32,7 @@ export interface ServerRuntimeContext {
   db: D1DatabaseLike;
   engine: 'cloudflare-d1' | 'cloudflare-d1-http' | 'sqlite-local';
   sessionSecret?: string;
+  onTenantDataChanged?: (tenantId: string, kind: string) => void;
 }
 
 export interface AuthSessionClaims {
@@ -42,6 +45,9 @@ export interface AuthSessionClaims {
 }
 
 const VALID_ROLES: ReadonlySet<string> = new Set(['admin', 'secretary', 'finance_secretary', 'accountant', 'standard']);
+const SESSION_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days persistent sliding session
+const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1000;
+const SESSION_RENEW_THRESHOLD_MS = 1000 * 60 * 60 * 24 * 25; // Renew rolling token/cookie when < 25 days left
 
 // Cached runtime signing secret (sourced from env.SESSION_SECRET or persisted in server_secrets)
 let cachedRuntimeSecret: string | null = null;
@@ -224,20 +230,25 @@ async function verifySessionToken(token: string, secret: string): Promise<AuthSe
   }
 }
 
+export function canWriteNotices(role: UserRole): boolean {
+  return role === 'admin' || role === 'secretary' || role === 'finance_secretary';
+}
+
 export function canMutateTable(role: UserRole, table: SyncTableName): boolean {
   if (role === 'admin') return true;
   if (table === 'settings_personal') return true;
   if (table === 'bible_versions') return true;
+  if (table === 'notice_replies') return true; // All workspace members may reply; edit/delete ownership enforced per row
   if (role === 'secretary') {
     return table !== 'transactions';
   }
   if (role === 'finance_secretary') {
-    return table === 'events' || table === 'transactions';
+    return table === 'events' || table === 'transactions' || table === 'church_notices';
   }
   if (role === 'accountant') {
     return table === 'transactions';
   }
-  return false; // 'standard' is read-only on church administration & accounting records
+  return false; // 'standard' is read-only on church administration, notices publishing & accounting records
 }
 
 function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
@@ -523,7 +534,49 @@ const SCHEMA_STATEMENTS = [
     chunk_index INTEGER NOT NULL,
     chunk_data TEXT NOT NULL,
     PRIMARY KEY (tenant_id, version_sync_id, chunk_index)
-  )`
+  )`,
+  `CREATE TABLE IF NOT EXISTS church_notices (
+    sync_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    heading TEXT NOT NULL,
+    body TEXT NOT NULL,
+    banner_image TEXT DEFAULT '',
+    attachments_json TEXT DEFAULT '[]',
+    tagged_users_json TEXT DEFAULT '[]',
+    likes_json TEXT DEFAULT '[]',
+    author_user_id TEXT NOT NULL,
+    author_name TEXT NOT NULL,
+    author_role TEXT NOT NULL,
+    author_avatar TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    edited_at TEXT DEFAULT NULL,
+    edited_by_user_id TEXT DEFAULT NULL,
+    edited_by_name TEXT DEFAULT NULL,
+    edited_by_role TEXT DEFAULT NULL,
+    is_admin_edited INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT DEFAULT NULL,
+    PRIMARY KEY (tenant_id, sync_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_church_notices_tenant_updated ON church_notices(tenant_id, updated_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_church_notices_tenant_created ON church_notices(tenant_id, created_at)`,
+  `CREATE TABLE IF NOT EXISTS notice_replies (
+    sync_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    notice_sync_id TEXT NOT NULL,
+    body TEXT NOT NULL,
+    tagged_users_json TEXT DEFAULT '[]',
+    author_user_id TEXT NOT NULL,
+    author_name TEXT NOT NULL,
+    author_role TEXT NOT NULL,
+    author_avatar TEXT DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    deleted_at TEXT DEFAULT NULL,
+    PRIMARY KEY (tenant_id, sync_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_notice_replies_tenant_updated ON notice_replies(tenant_id, updated_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_notice_replies_notice ON notice_replies(tenant_id, notice_sync_id)`
 ];
 
 const SCHEMA_MIGRATIONS = [
@@ -647,6 +700,194 @@ async function authenticateRequest(
   claims.role = String(dbUser.role) as UserRole;
   void usedCookie;
   return { claims, dbUser, dbTenant, token };
+}
+
+export async function verifyRequestAuth(
+  request: Request,
+  ctx: ServerRuntimeContext
+): Promise<{ claims: AuthSessionClaims } | null> {
+  await ensureSchema(ctx.db);
+  const auth = await authenticateRequest(request, ctx);
+  if (!auth) return null;
+  return { claims: auth.claims };
+}
+
+interface SanitizedNoticeAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  kind: 'image' | 'document';
+  dataUrl: string;
+}
+
+interface SanitizedTaggedUser {
+  userId: string;
+  username: string;
+  fullName: string;
+}
+
+const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const ALLOWED_ATTACHMENT_MIMES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+  'application/pdf',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'text/plain',
+  'text/csv'
+]);
+const BASE64_BODY_RE = /^[A-Za-z0-9+/]+=*$/;
+const MAX_BANNER_DATA_URL_LEN = 1_200_000;
+const MAX_IMAGE_ATTACHMENT_LEN = 1_200_000;
+const MAX_DOC_ATTACHMENT_LEN = 3_400_000;
+const MAX_ATTACHMENTS_PER_NOTICE = 6;
+
+function safeParseJson<T>(raw: unknown, fallback: T): T {
+  try {
+    if (typeof raw !== 'string' || !raw) return fallback;
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function sanitizeBannerImage(raw: unknown): { value: string; error?: string } {
+  if (raw === null || raw === undefined || raw === '') return { value: '' };
+  if (typeof raw !== 'string') return { value: '', error: 'Invalid banner image format.' };
+  const trimmed = raw.trim();
+  if (!trimmed) return { value: '' };
+  if (trimmed.length > MAX_BANNER_DATA_URL_LEN) {
+    return { value: '', error: 'Banner image is too large even after compression. Please choose a smaller image.' };
+  }
+  const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/i.exec(trimmed);
+  if (!match || !ALLOWED_IMAGE_MIMES.has(match[1].toLowerCase())) {
+    return { value: '', error: 'Banner image must be a JPEG, PNG, or WebP file.' };
+  }
+  return { value: `data:${match[1].toLowerCase()};base64,${match[2]}` };
+}
+
+function sanitizeAttachments(raw: unknown): { value: SanitizedNoticeAttachment[]; error?: string } {
+  if (raw === null || raw === undefined) return { value: [] };
+  if (!Array.isArray(raw)) return { value: [], error: 'Attachments must be an array.' };
+  if (raw.length > MAX_ATTACHMENTS_PER_NOTICE) {
+    return { value: [], error: `Maximum ${MAX_ATTACHMENTS_PER_NOTICE} attachments allowed per notice.` };
+  }
+  const result: SanitizedNoticeAttachment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const rawMime = String(rec.mimeType || '').trim().toLowerCase().split(';')[0];
+    if (!ALLOWED_ATTACHMENT_MIMES.has(rawMime)) {
+      return { value: [], error: `Unsupported or disallowed file type: ${rawMime || 'unknown'}.` };
+    }
+    const rawDataUrl = typeof rec.dataUrl === 'string' ? rec.dataUrl.trim() : '';
+    const commaIdx = rawDataUrl.indexOf(',');
+    if (commaIdx === -1) {
+      return { value: [], error: 'Malformed file attachment encoding.' };
+    }
+    const header = rawDataUrl.slice(0, commaIdx).toLowerCase();
+    const base64Body = rawDataUrl.slice(commaIdx + 1);
+    if (header !== `data:${rawMime};base64` || !base64Body || !BASE64_BODY_RE.test(base64Body)) {
+      return { value: [], error: 'Attachment payload does not match its declared file type.' };
+    }
+    const isImage = ALLOWED_IMAGE_MIMES.has(rawMime);
+    const maxLen = isImage ? MAX_IMAGE_ATTACHMENT_LEN : MAX_DOC_ATTACHMENT_LEN;
+    if (rawDataUrl.length > maxLen) {
+      return {
+        value: [],
+        error: isImage
+          ? 'Attached image exceeds maximum compressed size limit.'
+          : 'Document attachment exceeds the 2.4 MB limit.'
+      };
+    }
+    const cleanName = String(rec.name || 'attachment')
+      .replace(/[/\\<>:"|?*\x00-\x1f]/g, '_')
+      .trim()
+      .slice(0, 140) || 'attachment';
+    const cleanId = String(rec.id || crypto.randomUUID()).trim().slice(0, 64);
+    const approxBytes = Math.floor((base64Body.length * 3) / 4);
+    const size = Number.isFinite(Number(rec.size)) && Number(rec.size) > 0 ? Math.min(Number(rec.size), approxBytes + 16) : approxBytes;
+    result.push({
+      id: cleanId,
+      name: cleanName,
+      mimeType: rawMime,
+      size,
+      kind: isImage ? 'image' : 'document',
+      dataUrl: `data:${rawMime};base64,${base64Body}`
+    });
+  }
+  return { value: result };
+}
+
+function sanitizeTaggedUsers(raw: unknown): SanitizedTaggedUser[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: SanitizedTaggedUser[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const username = String(rec.username || '')
+      .trim()
+      .replace(/^@+/, '')
+      .toLowerCase()
+      .slice(0, 48);
+    const fullName = String(rec.fullName || username).trim().slice(0, 80);
+    const userId = String(rec.userId || '').trim().slice(0, 64);
+    if (!username && !fullName) continue;
+    const key = userId || username || fullName.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ userId, username: username || fullName.toLowerCase().replace(/\s+/g, '.'), fullName });
+    if (out.length >= 30) break;
+  }
+  return out;
+}
+
+function formatNoticeRow(r: Record<string, unknown>) {
+  const likes = safeParseJson<string[]>(r.likes_json, []).filter(x => typeof x === 'string' && x.length > 0);
+  return {
+    syncId: String(r.sync_id),
+    heading: String(r.heading || ''),
+    body: String(r.body || ''),
+    bannerImage: String(r.banner_image || ''),
+    attachments: safeParseJson<SanitizedNoticeAttachment[]>(r.attachments_json, []),
+    taggedUsers: safeParseJson<SanitizedTaggedUser[]>(r.tagged_users_json, []),
+    likes,
+    authorUserId: String(r.author_user_id || ''),
+    authorName: String(r.author_name || 'Church Member'),
+    authorRole: String(r.author_role || 'standard') as UserRole,
+    authorAvatar: String(r.author_avatar || ''),
+    createdAt: String(r.created_at || r.updated_at || ''),
+    editedAt: r.edited_at ? String(r.edited_at) : null,
+    editedByUserId: r.edited_by_user_id ? String(r.edited_by_user_id) : null,
+    editedByName: r.edited_by_name ? String(r.edited_by_name) : null,
+    editedByRole: r.edited_by_role ? (String(r.edited_by_role) as UserRole) : null,
+    isAdminEdited: Number(r.is_admin_edited) === 1,
+    updatedAt: String(r.updated_at || ''),
+    deletedAt: r.deleted_at ? String(r.deleted_at) : null
+  };
+}
+
+function formatNoticeReplyRow(r: Record<string, unknown>) {
+  return {
+    syncId: String(r.sync_id),
+    noticeSyncId: String(r.notice_sync_id || ''),
+    body: String(r.body || ''),
+    taggedUsers: safeParseJson<SanitizedTaggedUser[]>(r.tagged_users_json, []),
+    authorUserId: String(r.author_user_id || ''),
+    authorName: String(r.author_name || 'Church Member'),
+    authorRole: String(r.author_role || 'standard') as UserRole,
+    authorAvatar: String(r.author_avatar || ''),
+    createdAt: String(r.created_at || r.updated_at || ''),
+    updatedAt: String(r.updated_at || ''),
+    deletedAt: r.deleted_at ? String(r.deleted_at) : null
+  };
 }
 
 function formatPublicUser(row: Record<string, unknown>) {
@@ -796,7 +1037,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         username,
         fullName,
         role: 'admin',
-        exp: Date.now() + 1000 * 60 * 60 * 24 * 7 // 7 days
+        exp: Date.now() + SESSION_TTL_MS
       };
       const secret = await resolveSigningSecret(ctx.db, ctx.sessionSecret);
       const token = await signSessionToken(claims, secret);
@@ -832,45 +1073,117 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
           updatedAt: now
         }
       }, 201, {
-        'Set-Cookie': buildSessionCookieHeader(request, token, 60 * 60 * 24 * 7)
+        'Set-Cookie': buildSessionCookieHeader(request, token, SESSION_TTL_SECONDS)
       });
     }
 
-    // 3. Login into Existing Church Workspace
+    // 3. Login into Existing Church Workspace (Auto-Detect by Username + PIN or Filter by Church Name / Workspace ID)
     if (path === '/api/auth/login' && method === 'POST') {
       const body = await readJsonBody(request);
       if (!body) return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
 
-      const tenantId = normalizeTenantIdInput(String(body.tenantId || ''));
+      const explicitTenantIdRaw = String(body.tenantId || '').trim();
+      const workspaceQueryRaw = String(body.churchName || body.workspace || explicitTenantIdRaw || '').trim();
       const username = validateUsername(String(body.username || ''));
       const pin = validatePin(String(body.pin || ''));
 
-      if (!tenantId || !username || !pin) {
-        return jsonResponse({ error: 'Workspace ID, valid username, and 4-digit PIN are required.' }, 400);
+      if (!username || !pin) {
+        return jsonResponse({ error: 'Valid username and 4-digit PIN are required.' }, 400);
       }
 
-      const dbTenant = await ctx.db
-        .prepare('SELECT id, name, branch, district, province, phone, address, email, venue, logo, created_at, updated_at FROM tenants WHERE id = ?')
-        .bind(tenantId)
-        .first<Record<string, unknown>>();
+      // Query all active user accounts matching username joined with their tenant workspace
+      const candidateRes = await ctx.db
+        .prepare(
+          `SELECT
+             u.id, u.tenant_id, u.full_name, u.username, u.pin_hash, u.role, u.profile_image,
+             u.phone, u.email, u.position, u.is_active, u.must_change_pin, u.created_at,
+             t.id AS t_id, t.name AS t_name, t.branch AS t_branch, t.district AS t_district,
+             t.province AS t_province, t.phone AS t_phone, t.address AS t_address,
+             t.email AS t_email, t.venue AS t_venue, t.logo AS t_logo,
+             t.created_at AS t_created_at, t.updated_at AS t_updated_at
+           FROM users u
+           JOIN tenants t ON t.id = u.tenant_id
+           WHERE LOWER(u.username) = ? AND u.is_active = 1
+           LIMIT 25`
+        )
+        .bind(username)
+        .all<Record<string, unknown>>();
 
-      if (!dbTenant) {
-        return jsonResponse({ error: 'Invalid Workspace ID, username, or PIN.' }, 401);
+      let candidates = candidateRes.results || [];
+
+      if (workspaceQueryRaw) {
+        const normalizedIdQuery = normalizeTenantIdInput(workspaceQueryRaw);
+        const lowerNameQuery = workspaceQueryRaw.replace(/\s+/g, ' ').trim().toLowerCase();
+
+        const exactMatches = candidates.filter((row) => {
+          const tId = String(row.t_id || '').toUpperCase();
+          const tName = String(row.t_name || '').replace(/\s+/g, ' ').trim().toLowerCase();
+          return (normalizedIdQuery && tId === normalizedIdQuery) || tName === lowerNameQuery;
+        });
+
+        if (exactMatches.length > 0) {
+          candidates = exactMatches;
+        } else {
+          // Helpful partial Church Name match (e.g. user types "Harare Central" for "AFC - Harare Central")
+          candidates = candidates.filter((row) => {
+            const tName = String(row.t_name || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            return tName.includes(lowerNameQuery);
+          });
+        }
       }
 
-      const dbUser = await ctx.db
-        .prepare('SELECT id, tenant_id, full_name, username, pin_hash, role, profile_image, phone, email, position, is_active, must_change_pin, created_at FROM users WHERE tenant_id = ? AND username = ?')
-        .bind(tenantId, username)
-        .first<Record<string, unknown>>();
-
-      if (!dbUser || Number(dbUser.is_active) !== 1) {
-        return jsonResponse({ error: 'Invalid Workspace ID, username, or PIN.' }, 401);
+      const verifiedMatches: Record<string, unknown>[] = [];
+      for (const row of candidates) {
+        const ok = await verifyPinHash(pin, String(row.pin_hash || ''));
+        if (ok) {
+          verifiedMatches.push(row);
+        }
       }
 
-      const validPin = await verifyPinHash(pin, String(dbUser.pin_hash || ''));
-      if (!validPin) {
-        return jsonResponse({ error: 'Invalid Workspace ID, username, or PIN.' }, 401);
+      if (verifiedMatches.length === 0) {
+        return jsonResponse({ error: 'Invalid username, church name, or 4-digit PIN.' }, 401);
       }
+
+      if (verifiedMatches.length > 1) {
+        return jsonResponse(
+          {
+            error: 'Multiple church workspaces matched this username and PIN. Please enter your Church Name above to sign in to the right church.',
+            requiresChurchName: true
+          },
+          409
+        );
+      }
+
+      const matched = verifiedMatches[0];
+      const tenantId = String(matched.t_id);
+      const dbUser: Record<string, unknown> = {
+        id: matched.id,
+        tenant_id: matched.tenant_id,
+        full_name: matched.full_name,
+        username: matched.username,
+        role: matched.role,
+        profile_image: matched.profile_image,
+        phone: matched.phone,
+        email: matched.email,
+        position: matched.position,
+        is_active: matched.is_active,
+        must_change_pin: matched.must_change_pin,
+        created_at: matched.created_at
+      };
+      const dbTenant: Record<string, unknown> = {
+        id: matched.t_id,
+        name: matched.t_name,
+        branch: matched.t_branch,
+        district: matched.t_district,
+        province: matched.t_province,
+        phone: matched.t_phone,
+        address: matched.t_address,
+        email: matched.t_email,
+        venue: matched.t_venue,
+        logo: matched.t_logo,
+        created_at: matched.t_created_at,
+        updated_at: matched.t_updated_at
+      };
 
       const role = String(dbUser.role) as UserRole;
       const claims: AuthSessionClaims = {
@@ -879,7 +1192,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         username: String(dbUser.username),
         fullName: String(dbUser.full_name),
         role,
-        exp: Date.now() + 1000 * 60 * 60 * 24 * 7
+        exp: Date.now() + SESSION_TTL_MS
       };
       const secret = await resolveSigningSecret(ctx.db, ctx.sessionSecret);
       const token = await signSessionToken(claims, secret);
@@ -889,7 +1202,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         user: formatPublicUser(dbUser),
         tenant: formatTenant(dbTenant)
       }, 200, {
-        'Set-Cookie': buildSessionCookieHeader(request, token, 60 * 60 * 24 * 7)
+        'Set-Cookie': buildSessionCookieHeader(request, token, SESSION_TTL_SECONDS)
       });
     }
 
@@ -914,15 +1227,33 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       return jsonResponse({ ok: true });
     }
 
-    // 5. Current Session Profile (+ restores in-memory token from HttpOnly session cookie on reload)
+    // 5. Current Session Profile (+ sliding 30-day session renewal from HttpOnly cookie or Bearer token)
     if (path === '/api/auth/me' && method === 'GET') {
       const auth = await authenticateRequest(request, ctx);
       if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
+
+      let responseToken = auth.token;
+      const extraHeaders: Record<string, string> = {};
+      const remainingMs = auth.claims.exp - Date.now();
+      if (remainingMs < SESSION_RENEW_THRESHOLD_MS) {
+        const renewedClaims: AuthSessionClaims = {
+          userId: String(auth.dbUser.id),
+          tenantId: auth.claims.tenantId,
+          username: String(auth.dbUser.username),
+          fullName: String(auth.dbUser.full_name),
+          role: String(auth.dbUser.role) as UserRole,
+          exp: Date.now() + SESSION_TTL_MS
+        };
+        const secret = await resolveSigningSecret(ctx.db, ctx.sessionSecret);
+        responseToken = await signSessionToken(renewedClaims, secret);
+        extraHeaders['Set-Cookie'] = buildSessionCookieHeader(request, responseToken, SESSION_TTL_SECONDS);
+      }
+
       return jsonResponse({
-        token: auth.token,
+        token: responseToken,
         user: formatPublicUser(auth.dbUser),
         tenant: formatTenant(auth.dbTenant)
-      });
+      }, 200, extraHeaders);
     }
 
     // 5b. Logout (clears HttpOnly session cookie)
@@ -1184,8 +1515,13 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
 
       const tenantId = auth.claims.tenantId;
       const role = auth.claims.role;
+      const authorFullName = String(auth.dbUser.full_name || auth.claims.fullName || auth.claims.username);
+      const authorAvatar = String(auth.dbUser.profile_image || '');
       const applied: string[] = [];
       const rejected: Array<{ syncId: string; table: string; reason: string }> = [];
+      // Always use authoritative server clock so client clock skew never hides updates from other devices
+      const batchBaseMs = Date.now();
+      let itemSeq = 0;
 
       for (const rawItem of changes) {
         if (!rawItem || typeof rawItem !== 'object') continue;
@@ -1193,10 +1529,10 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         const table = String(item.table || '') as SyncTableName;
         const op = String(item.op || 'upsert');
         const syncId = String(item.syncId || '').trim();
-        const updatedAt = String(item.updatedAt || new Date().toISOString());
+        const updatedAt = new Date(batchBaseMs + itemSeq++).toISOString();
         const payload = (item.payload && typeof item.payload === 'object' ? item.payload : {}) as Record<string, unknown>;
 
-        if (!syncId) continue;
+        if (!syncId || syncId.length > 128) continue;
 
         if (!canMutateTable(role, table)) {
           rejected.push({
@@ -1227,8 +1563,21 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
               applied.push(syncId);
               break;
             case 'settings_personal':
-              await ctx.db.prepare('UPDATE settings_personal SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
-              applied.push(syncId);
+              if (role === 'admin') {
+                await ctx.db.prepare('UPDATE settings_personal SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
+                applied.push(syncId);
+              } else {
+                const ownRow = await ctx.db
+                  .prepare('SELECT user_id FROM settings_personal WHERE tenant_id = ? AND sync_id = ?')
+                  .bind(tenantId, syncId)
+                  .first<{ user_id?: string }>();
+                if (ownRow && ownRow.user_id && String(ownRow.user_id) !== auth.claims.userId) {
+                  rejected.push({ syncId, table, reason: 'Forbidden: Cannot delete another user’s personal profile.' });
+                } else {
+                  await ctx.db.prepare('UPDATE settings_personal SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ? AND user_id = ?').bind(deletedAt, updatedAt, tenantId, syncId, auth.claims.userId).run();
+                  applied.push(syncId);
+                }
+              }
               break;
             case 'bible_interactions':
               await ctx.db.prepare('UPDATE bible_interactions SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
@@ -1251,6 +1600,37 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
               await ctx.db.prepare('UPDATE bible_versions SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
               applied.push(syncId);
               break;
+            case 'church_notices': {
+              const existingNotice = await ctx.db
+                .prepare('SELECT author_user_id FROM church_notices WHERE tenant_id = ? AND sync_id = ?')
+                .bind(tenantId, syncId)
+                .first<{ author_user_id?: string }>();
+              if (!existingNotice) {
+                applied.push(syncId);
+              } else if (role !== 'admin' && String(existingNotice.author_user_id) !== auth.claims.userId) {
+                rejected.push({ syncId, table, reason: 'Forbidden: Only the composer or an Admin can delete this notice.' });
+              } else {
+                await ctx.db.prepare('UPDATE church_notices SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
+                await ctx.db.prepare('UPDATE notice_replies SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND notice_sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
+                applied.push(syncId);
+              }
+              break;
+            }
+            case 'notice_replies': {
+              const existingReply = await ctx.db
+                .prepare('SELECT author_user_id FROM notice_replies WHERE tenant_id = ? AND sync_id = ?')
+                .bind(tenantId, syncId)
+                .first<{ author_user_id?: string }>();
+              if (!existingReply) {
+                applied.push(syncId);
+              } else if (role !== 'admin' && String(existingReply.author_user_id) !== auth.claims.userId) {
+                rejected.push({ syncId, table, reason: 'Forbidden: Only the reply author or an Admin can delete this reply.' });
+              } else {
+                await ctx.db.prepare('UPDATE notice_replies SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
+                applied.push(syncId);
+              }
+              break;
+            }
           }
           continue;
         }
@@ -1377,7 +1757,18 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
             break;
 
           case 'settings_personal': {
-            const targetUserId = String(payload.userId || auth.claims.userId);
+            // Row-level security: non-admins may only write their own personal profile row
+            if (role !== 'admin') {
+              const existingPersonal = await ctx.db
+                .prepare('SELECT user_id FROM settings_personal WHERE tenant_id = ? AND sync_id = ?')
+                .bind(tenantId, syncId)
+                .first<{ user_id?: string }>();
+              if (existingPersonal && existingPersonal.user_id && String(existingPersonal.user_id) !== auth.claims.userId) {
+                rejected.push({ syncId, table, reason: 'Forbidden: Cannot modify another user’s personal profile.' });
+                break;
+              }
+            }
+            const targetUserId = role === 'admin' ? String(payload.userId || auth.claims.userId) : auth.claims.userId;
             const pName = String(payload.name || '');
             const pImage = String(payload.profileImage || '');
             const pPhone = String(payload.phone || '');
@@ -1519,7 +1910,46 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
             break;
 
           case 'bible_versions': {
-            const booksJson = JSON.stringify(payload.booksData && typeof payload.booksData === 'object' ? payload.booksData : {});
+            const abbr = String(payload.versionAbbreviation || '').trim().toUpperCase();
+            const versionName = String(payload.versionName || '');
+            const incomingBooks = (payload.booksData && typeof payload.booksData === 'object' ? payload.booksData : {}) as Record<string, unknown>;
+            const incomingBookCount = Object.keys(incomingBooks).length;
+
+            // Do not allow a sparse offline backup to overwrite an already stored fuller edition on the server
+            if (abbr) {
+              const existingVer = await ctx.db
+                .prepare('SELECT sync_id, version_name, chunk_count, LENGTH(books_json) AS books_len FROM bible_versions WHERE tenant_id = ? AND UPPER(version_abbreviation) = ? AND deleted_at IS NULL')
+                .bind(tenantId, abbr)
+                .first<Record<string, unknown>>();
+
+              const isIncomingBackup = versionName.toLowerCase().includes('offline backup');
+              const serverLooksFuller = existingVer && (
+                Number(existingVer.chunk_count || 0) > 0 ||
+                Number(existingVer.books_len || 0) > 150000 ||
+                !String(existingVer.version_name || '').toLowerCase().includes('offline backup')
+              );
+
+              if (existingVer && isIncomingBackup && serverLooksFuller && incomingBookCount < 60) {
+                applied.push(syncId);
+                break;
+              }
+            }
+
+            // Ensure single canonical record per versionAbbreviation in tenant
+            if (abbr) {
+              const staleRows = await ctx.db
+                .prepare('SELECT sync_id FROM bible_versions WHERE tenant_id = ? AND UPPER(version_abbreviation) = ? AND sync_id != ?')
+                .bind(tenantId, abbr, syncId)
+                .all<Record<string, unknown>>();
+              for (const stale of staleRows.results || []) {
+                const staleId = String(stale.sync_id || '');
+                if (!staleId) continue;
+                await ctx.db.prepare('DELETE FROM bible_version_chunks WHERE tenant_id = ? AND version_sync_id = ?').bind(tenantId, staleId).run();
+                await ctx.db.prepare('DELETE FROM bible_versions WHERE tenant_id = ? AND sync_id = ?').bind(tenantId, staleId).run();
+              }
+            }
+
+            const booksJson = JSON.stringify(incomingBooks);
             const CHUNK_THRESHOLD = 750000;
             const CHUNK_SIZE = 500000;
 
@@ -1550,9 +1980,9 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
                 .bind(
                   syncId,
                   tenantId,
-                  String(payload.versionId || payload.versionAbbreviation || ''),
-                  String(payload.versionAbbreviation || ''),
-                  String(payload.versionName || ''),
+                  String(payload.versionId || abbr || ''),
+                  abbr || String(payload.versionAbbreviation || ''),
+                  versionName,
                   String(payload.language || 'English'),
                   totalChunks,
                   updatedAt
@@ -1568,11 +1998,157 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
                 .bind(
                   syncId,
                   tenantId,
-                  String(payload.versionId || payload.versionAbbreviation || ''),
-                  String(payload.versionAbbreviation || ''),
-                  String(payload.versionName || ''),
+                  String(payload.versionId || abbr || ''),
+                  abbr || String(payload.versionAbbreviation || ''),
+                  versionName,
                   String(payload.language || 'English'),
                   booksJson,
+                  updatedAt
+                )
+                .run();
+            }
+            applied.push(syncId);
+            break;
+          }
+
+          case 'church_notices': {
+            const heading = String(payload.heading || '').trim().slice(0, 200);
+            const noticeBody = String(payload.body || '').trim().slice(0, 12000);
+            if (!heading || !noticeBody) {
+              rejected.push({ syncId, table, reason: 'Notice heading and message body are required.' });
+              break;
+            }
+            const bannerRes = sanitizeBannerImage(payload.bannerImage);
+            if (bannerRes.error) {
+              rejected.push({ syncId, table, reason: bannerRes.error });
+              break;
+            }
+            const attRes = sanitizeAttachments(payload.attachments);
+            if (attRes.error) {
+              rejected.push({ syncId, table, reason: attRes.error });
+              break;
+            }
+            const taggedUsers = sanitizeTaggedUsers(payload.taggedUsers);
+
+            const existing = await ctx.db
+              .prepare('SELECT * FROM church_notices WHERE tenant_id = ? AND sync_id = ?')
+              .bind(tenantId, syncId)
+              .first<Record<string, unknown>>();
+
+            if (existing && !existing.deleted_at) {
+              const isComposer = String(existing.author_user_id) === auth.claims.userId;
+              if (!isComposer && role !== 'admin') {
+                rejected.push({ syncId, table, reason: 'Forbidden: Only the original composer or a Church Admin can edit this notice.' });
+                break;
+              }
+              const isAdminEdited = role === 'admin' ? 1 : Number(existing.is_admin_edited || 0);
+              await ctx.db
+                .prepare(
+                  `UPDATE church_notices
+                   SET heading = ?, body = ?, banner_image = ?, attachments_json = ?, tagged_users_json = ?,
+                       edited_at = ?, edited_by_user_id = ?, edited_by_name = ?, edited_by_role = ?,
+                       is_admin_edited = ?, updated_at = ?, deleted_at = NULL
+                   WHERE tenant_id = ? AND sync_id = ?`
+                )
+                .bind(
+                  heading,
+                  noticeBody,
+                  bannerRes.value,
+                  JSON.stringify(attRes.value),
+                  JSON.stringify(taggedUsers),
+                  updatedAt,
+                  auth.claims.userId,
+                  authorFullName,
+                  role,
+                  isAdminEdited,
+                  updatedAt,
+                  tenantId,
+                  syncId
+                )
+                .run();
+            } else {
+              await ctx.db
+                .prepare(
+                  `INSERT OR REPLACE INTO church_notices
+                   (sync_id, tenant_id, heading, body, banner_image, attachments_json, tagged_users_json, likes_json,
+                    author_user_id, author_name, author_role, author_avatar, created_at,
+                    edited_at, edited_by_user_id, edited_by_name, edited_by_role, is_admin_edited, updated_at, deleted_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 0, ?, NULL)`
+                )
+                .bind(
+                  syncId,
+                  tenantId,
+                  heading,
+                  noticeBody,
+                  bannerRes.value,
+                  JSON.stringify(attRes.value),
+                  JSON.stringify(taggedUsers),
+                  auth.claims.userId,
+                  authorFullName,
+                  role,
+                  authorAvatar,
+                  updatedAt,
+                  updatedAt
+                )
+                .run();
+            }
+            applied.push(syncId);
+            break;
+          }
+
+          case 'notice_replies': {
+            const noticeSyncId = String(payload.noticeSyncId || '').trim();
+            const replyBody = String(payload.body || '').trim().slice(0, 4000);
+            if (!noticeSyncId || !replyBody) {
+              rejected.push({ syncId, table, reason: 'Reply text and notice reference are required.' });
+              break;
+            }
+            const parentNotice = await ctx.db
+              .prepare('SELECT sync_id FROM church_notices WHERE tenant_id = ? AND sync_id = ? AND deleted_at IS NULL')
+              .bind(tenantId, noticeSyncId)
+              .first<{ sync_id?: string }>();
+            if (!parentNotice) {
+              rejected.push({ syncId, table, reason: 'Referenced notice does not exist.' });
+              break;
+            }
+            const taggedUsers = sanitizeTaggedUsers(payload.taggedUsers);
+            const existingReply = await ctx.db
+              .prepare('SELECT author_user_id, created_at, author_name, author_role, author_avatar FROM notice_replies WHERE tenant_id = ? AND sync_id = ?')
+              .bind(tenantId, syncId)
+              .first<Record<string, unknown>>();
+
+            if (existingReply) {
+              if (String(existingReply.author_user_id) !== auth.claims.userId && role !== 'admin') {
+                rejected.push({ syncId, table, reason: 'Forbidden: Only the reply author or an Admin can edit this reply.' });
+                break;
+              }
+              await ctx.db
+                .prepare(
+                  `UPDATE notice_replies
+                   SET body = ?, tagged_users_json = ?, updated_at = ?, deleted_at = NULL
+                   WHERE tenant_id = ? AND sync_id = ?`
+                )
+                .bind(replyBody, JSON.stringify(taggedUsers), updatedAt, tenantId, syncId)
+                .run();
+            } else {
+              await ctx.db
+                .prepare(
+                  `INSERT OR REPLACE INTO notice_replies
+                   (sync_id, tenant_id, notice_sync_id, body, tagged_users_json,
+                    author_user_id, author_name, author_role, author_avatar, created_at, updated_at, deleted_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+                )
+                .bind(
+                  syncId,
+                  tenantId,
+                  noticeSyncId,
+                  replyBody,
+                  JSON.stringify(taggedUsers),
+                  auth.claims.userId,
+                  authorFullName,
+                  role,
+                  authorAvatar,
+                  updatedAt,
                   updatedAt
                 )
                 .run();
@@ -1583,6 +2159,10 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         }
       }
 
+      if (applied.length > 0) {
+        ctx.onTenantDataChanged?.(tenantId, 'sync');
+      }
+
       return jsonResponse({
         ok: true,
         applied,
@@ -1591,18 +2171,23 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       });
     }
 
-    // 10. Cloud Sync Pull (Authenticated, Tenant-Isolated)
+    // 10. Cloud Sync Pull (Authenticated, Tenant-Isolated, Skew-Safe Window)
     if (path === '/api/sync/pull' && method === 'GET') {
       const auth = await authenticateRequest(request, ctx);
       if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
 
       const tenantId = auth.claims.tenantId;
-      const since = url.searchParams.get('since') || '';
-      const hasSince = since.trim().length > 0;
+      // Capture watermark BEFORE querying so concurrent writes mid-pull are captured on the next cycle
+      const pullWatermark = new Date().toISOString();
+      const rawSince = (url.searchParams.get('since') || '').trim();
+      const parsedSinceMs = rawSince ? Date.parse(rawSince) : NaN;
+      const hasSince = rawSince.length > 0 && Number.isFinite(parsedSinceMs);
+      // 2-second overlap protects against millisecond ties and inflight commits (client upsert is idempotent)
+      const effectiveSince = hasSince ? new Date(Math.max(0, parsedSinceMs - 2000)).toISOString() : '';
 
       const queryTable = async (tableSqlWithSince: string, tableSqlAll: string) => {
         if (hasSince) {
-          const res = await ctx.db.prepare(tableSqlWithSince).bind(tenantId, since).all<Record<string, unknown>>();
+          const res = await ctx.db.prepare(tableSqlWithSince).bind(tenantId, effectiveSince).all<Record<string, unknown>>();
           return res.results || [];
         }
         const res = await ctx.db.prepare(tableSqlAll).bind(tenantId).all<Record<string, unknown>>();
@@ -1619,58 +2204,64 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         noteRows,
         topicRows,
         progressRows,
-        versionRows
+        versionRows,
+        bibleManifestRes,
+        noticeRows,
+        noticeReplyRows
       ] = await Promise.all([
         queryTable(
-          'SELECT * FROM settings_church WHERE tenant_id = ? AND updated_at > ?',
+          'SELECT * FROM settings_church WHERE tenant_id = ? AND updated_at >= ?',
           'SELECT * FROM settings_church WHERE tenant_id = ? AND deleted_at IS NULL'
         ),
         queryTable(
-          'SELECT * FROM settings_personal WHERE tenant_id = ? AND updated_at > ?',
+          'SELECT * FROM settings_personal WHERE tenant_id = ? AND updated_at >= ?',
           'SELECT * FROM settings_personal WHERE tenant_id = ? AND deleted_at IS NULL'
         ),
         queryTable(
-          'SELECT * FROM members WHERE tenant_id = ? AND updated_at > ?',
+          'SELECT * FROM members WHERE tenant_id = ? AND updated_at >= ?',
           'SELECT * FROM members WHERE tenant_id = ? AND deleted_at IS NULL'
         ),
         queryTable(
-          'SELECT * FROM events WHERE tenant_id = ? AND updated_at > ?',
+          'SELECT * FROM events WHERE tenant_id = ? AND updated_at >= ?',
           'SELECT * FROM events WHERE tenant_id = ? AND deleted_at IS NULL'
         ),
         queryTable(
-          'SELECT * FROM transactions WHERE tenant_id = ? AND updated_at > ?',
+          'SELECT * FROM transactions WHERE tenant_id = ? AND updated_at >= ?',
           'SELECT * FROM transactions WHERE tenant_id = ? AND deleted_at IS NULL'
         ),
         queryTable(
-          'SELECT * FROM bible_interactions WHERE tenant_id = ? AND updated_at > ?',
+          'SELECT * FROM bible_interactions WHERE tenant_id = ? AND updated_at >= ?',
           'SELECT * FROM bible_interactions WHERE tenant_id = ? AND deleted_at IS NULL'
         ),
         queryTable(
-          'SELECT * FROM study_notes WHERE tenant_id = ? AND updated_at > ?',
+          'SELECT * FROM study_notes WHERE tenant_id = ? AND updated_at >= ?',
           'SELECT * FROM study_notes WHERE tenant_id = ? AND deleted_at IS NULL'
         ),
         queryTable(
-          'SELECT * FROM study_topics WHERE tenant_id = ? AND updated_at > ?',
+          'SELECT * FROM study_topics WHERE tenant_id = ? AND updated_at >= ?',
           'SELECT * FROM study_topics WHERE tenant_id = ? AND deleted_at IS NULL'
         ),
         queryTable(
-          'SELECT * FROM reading_progress WHERE tenant_id = ? AND updated_at > ?',
+          'SELECT * FROM reading_progress WHERE tenant_id = ? AND updated_at >= ?',
           'SELECT * FROM reading_progress WHERE tenant_id = ? AND deleted_at IS NULL'
         ),
         queryTable(
-          'SELECT * FROM bible_versions WHERE tenant_id = ? AND updated_at > ?',
+          'SELECT * FROM bible_versions WHERE tenant_id = ? AND updated_at >= ?',
           'SELECT * FROM bible_versions WHERE tenant_id = ? AND deleted_at IS NULL'
+        ),
+        ctx.db
+          .prepare('SELECT sync_id, version_id, version_abbreviation, version_name, language, updated_at FROM bible_versions WHERE tenant_id = ? AND deleted_at IS NULL')
+          .bind(tenantId)
+          .all<Record<string, unknown>>(),
+        queryTable(
+          'SELECT * FROM church_notices WHERE tenant_id = ? AND updated_at >= ? ORDER BY created_at DESC',
+          'SELECT * FROM church_notices WHERE tenant_id = ? AND deleted_at IS NULL ORDER BY created_at DESC'
+        ),
+        queryTable(
+          'SELECT * FROM notice_replies WHERE tenant_id = ? AND updated_at >= ? ORDER BY created_at ASC',
+          'SELECT * FROM notice_replies WHERE tenant_id = ? AND deleted_at IS NULL ORDER BY created_at ASC'
         )
       ]);
-
-      const safeParseJson = <T,>(raw: unknown, fallback: T): T => {
-        try {
-          if (typeof raw !== 'string' || !raw) return fallback;
-          return JSON.parse(raw) as T;
-        } catch {
-          return fallback;
-        }
-      };
 
       // Reassemble chunked Bible translations stored across bible_version_chunks
       const assembledBibleVersions = await Promise.all(
@@ -1711,10 +2302,23 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         .bind(auth.claims.userId, tenantId)
         .first<Record<string, unknown>>();
 
+      const availableBibleVersions = (bibleManifestRes.results || [])
+        .filter(r => String(r.version_abbreviation || '') !== 'SEED')
+        .map(r => ({
+          syncId: String(r.sync_id),
+          versionId: String(r.version_id || ''),
+          versionAbbreviation: String(r.version_abbreviation || ''),
+          versionName: String(r.version_name || ''),
+          language: String(r.language || 'English'),
+          updatedAt: String(r.updated_at || '')
+        }));
+
       return jsonResponse({
-        serverTime: new Date().toISOString(),
+        serverTime: pullWatermark,
+        isFullPull: !hasSince,
         tenant: formatTenant(auth.dbTenant),
         user: formatPublicUser(freshDbUser || auth.dbUser),
+        availableBibleVersions,
         data: {
           settings_church: settingsRows.map(r => ({
             syncId: String(r.sync_id),
@@ -1822,9 +2426,425 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
             updatedAt: String(r.updated_at),
             deletedAt: r.deleted_at ? String(r.deleted_at) : null
           })),
-          bible_versions: assembledBibleVersions.filter(v => v.versionAbbreviation !== 'SEED')
+          bible_versions: assembledBibleVersions.filter(v => v.versionAbbreviation !== 'SEED'),
+          church_notices: noticeRows.map(formatNoticeRow),
+          notice_replies: noticeReplyRows.map(formatNoticeReplyRow)
         }
       });
+    }
+
+    // 10b. Fallback for SSE sync stream on stateless edge runtimes (Node server intercepts live stream)
+    if (path === '/api/sync/stream' && method === 'GET') {
+      const auth = await authenticateRequest(request, ctx);
+      if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
+      return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } });
+    }
+
+    // 10b-2. Shared Workspace Bible Translations Fetch (Available to ALL workspace members)
+    if (path === '/api/bible-versions' && method === 'GET') {
+      const auth = await authenticateRequest(request, ctx);
+      if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
+      const res = await ctx.db
+        .prepare('SELECT sync_id, version_id, version_abbreviation, version_name, language, updated_at FROM bible_versions WHERE tenant_id = ? AND deleted_at IS NULL')
+        .bind(auth.claims.tenantId)
+        .all<Record<string, unknown>>();
+
+      return jsonResponse({
+        versions: (res.results || [])
+          .filter(r => String(r.version_abbreviation || '') !== 'SEED')
+          .map(r => ({
+            syncId: String(r.sync_id),
+            versionId: String(r.version_id || ''),
+            versionAbbreviation: String(r.version_abbreviation || ''),
+            versionName: String(r.version_name || ''),
+            language: String(r.language || 'English'),
+            updatedAt: String(r.updated_at || '')
+          }))
+      });
+    }
+
+    if (path.startsWith('/api/bible-versions/') && method === 'GET') {
+      const auth = await authenticateRequest(request, ctx);
+      if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
+      const targetSyncId = decodeURIComponent(path.slice('/api/bible-versions/'.length)).trim();
+      if (!targetSyncId) return jsonResponse({ error: 'Bible version syncId is required.' }, 400);
+
+      const row = await ctx.db
+        .prepare('SELECT * FROM bible_versions WHERE tenant_id = ? AND sync_id = ? AND deleted_at IS NULL')
+        .bind(auth.claims.tenantId, targetSyncId)
+        .first<Record<string, unknown>>();
+      if (!row) return jsonResponse({ error: 'Bible translation not found.' }, 404);
+
+      const chunkCount = Number(row.chunk_count || 0);
+      let booksData: Record<string, Record<string, string[]>> = {};
+      if (chunkCount > 0) {
+        const chunksRes = await ctx.db
+          .prepare('SELECT chunk_data FROM bible_version_chunks WHERE tenant_id = ? AND version_sync_id = ? ORDER BY chunk_index ASC')
+          .bind(auth.claims.tenantId, targetSyncId)
+          .all<Record<string, unknown>>();
+        const fullJson = (chunksRes.results || []).map(c => String(c.chunk_data || '')).join('');
+        booksData = safeParseJson<Record<string, Record<string, string[]>>>(fullJson, {});
+      } else {
+        booksData = safeParseJson<Record<string, Record<string, string[]>>>(row.books_json, {});
+      }
+
+      return jsonResponse({
+        version: {
+          syncId: String(row.sync_id),
+          versionId: String(row.version_id || ''),
+          versionAbbreviation: String(row.version_abbreviation || ''),
+          versionName: String(row.version_name || ''),
+          language: String(row.language || 'English'),
+          booksData,
+          updatedAt: String(row.updated_at || '')
+        }
+      });
+    }
+
+    // 10c. Church Notice Board REST Endpoints (Authenticated, Tenant-Isolated, Strict RBAC & Ownership)
+    if (path === '/api/notices' && method === 'GET') {
+      const auth = await authenticateRequest(request, ctx);
+      if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
+      const tenantId = auth.claims.tenantId;
+
+      const [noticesRes, repliesRes] = await Promise.all([
+        ctx.db
+          .prepare('SELECT * FROM church_notices WHERE tenant_id = ? AND deleted_at IS NULL ORDER BY created_at DESC')
+          .bind(tenantId)
+          .all<Record<string, unknown>>(),
+        ctx.db
+          .prepare('SELECT * FROM notice_replies WHERE tenant_id = ? AND deleted_at IS NULL ORDER BY created_at ASC')
+          .bind(tenantId)
+          .all<Record<string, unknown>>()
+      ]);
+
+      return jsonResponse({
+        notices: (noticesRes.results || []).map(formatNoticeRow),
+        replies: (repliesRes.results || []).map(formatNoticeReplyRow),
+        serverTime: new Date().toISOString()
+      });
+    }
+
+    if (path === '/api/notices' && method === 'POST') {
+      const auth = await authenticateRequest(request, ctx);
+      if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (!canWriteNotices(auth.claims.role)) {
+        return jsonResponse(
+          { error: 'Forbidden: Only Admins, Secretaries, and Finance Secretaries can post church notices.' },
+          403
+        );
+      }
+
+      const body = await readJsonBody(request);
+      if (!body) return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+
+      const heading = String(body.heading || '').trim().slice(0, 200);
+      const noticeBody = String(body.body || '').trim().slice(0, 12000);
+      if (!heading || heading.length < 2) {
+        return jsonResponse({ error: 'Please provide a notice heading.' }, 400);
+      }
+      if (!noticeBody) {
+        return jsonResponse({ error: 'Please enter the notice message.' }, 400);
+      }
+
+      const bannerRes = sanitizeBannerImage(body.bannerImage);
+      if (bannerRes.error) return jsonResponse({ error: bannerRes.error }, 400);
+
+      const attRes = sanitizeAttachments(body.attachments);
+      if (attRes.error) return jsonResponse({ error: attRes.error }, 400);
+
+      const taggedUsers = sanitizeTaggedUsers(body.taggedUsers);
+      const rawSyncId = typeof body.syncId === 'string' ? body.syncId.trim() : '';
+      const syncId = rawSyncId && /^[a-zA-Z0-9_-]{8,128}$/.test(rawSyncId) ? rawSyncId : crypto.randomUUID();
+      const now = new Date().toISOString();
+      const authorName = String(auth.dbUser.full_name || auth.claims.fullName || auth.claims.username);
+      const authorAvatar = String(auth.dbUser.profile_image || '');
+
+      await ctx.db
+        .prepare(
+          `INSERT INTO church_notices
+           (sync_id, tenant_id, heading, body, banner_image, attachments_json, tagged_users_json, likes_json,
+            author_user_id, author_name, author_role, author_avatar, created_at,
+            edited_at, edited_by_user_id, edited_by_name, edited_by_role, is_admin_edited, updated_at, deleted_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 0, ?, NULL)`
+        )
+        .bind(
+          syncId,
+          auth.claims.tenantId,
+          heading,
+          noticeBody,
+          bannerRes.value,
+          JSON.stringify(attRes.value),
+          JSON.stringify(taggedUsers),
+          auth.claims.userId,
+          authorName,
+          auth.claims.role,
+          authorAvatar,
+          now,
+          now
+        )
+        .run();
+
+      const created = await ctx.db
+        .prepare('SELECT * FROM church_notices WHERE tenant_id = ? AND sync_id = ?')
+        .bind(auth.claims.tenantId, syncId)
+        .first<Record<string, unknown>>();
+
+      ctx.onTenantDataChanged?.(auth.claims.tenantId, 'notice_created');
+      return jsonResponse({ notice: formatNoticeRow(created!) }, 201);
+    }
+
+    if (path.startsWith('/api/notices/')) {
+      const rest = path.slice('/api/notices/'.length);
+      const segments = rest.split('/').filter(Boolean).map(s => {
+        try {
+          return decodeURIComponent(s);
+        } catch {
+          return s;
+        }
+      });
+
+      const noticeSyncId = segments[0] || '';
+      if (!noticeSyncId) return jsonResponse({ error: 'Notice ID required.' }, 400);
+
+      // PATCH /api/notices/:syncId (Original Composer OR Admin only)
+      if (segments.length === 1 && method === 'PATCH') {
+        const auth = await authenticateRequest(request, ctx);
+        if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
+
+        const existing = await ctx.db
+          .prepare('SELECT * FROM church_notices WHERE tenant_id = ? AND sync_id = ? AND deleted_at IS NULL')
+          .bind(auth.claims.tenantId, noticeSyncId)
+          .first<Record<string, unknown>>();
+
+        if (!existing) return jsonResponse({ error: 'Notice not found.' }, 404);
+
+        const isComposer = String(existing.author_user_id) === auth.claims.userId;
+        const isAdmin = auth.claims.role === 'admin';
+        if (!isComposer && !isAdmin) {
+          return jsonResponse(
+            { error: 'Forbidden: Only the original composer or a Church Admin can edit this notice.' },
+            403
+          );
+        }
+
+        const body = await readJsonBody(request);
+        if (!body) return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+
+        const heading = body.heading !== undefined ? String(body.heading).trim().slice(0, 200) : String(existing.heading);
+        const noticeBody = body.body !== undefined ? String(body.body).trim().slice(0, 12000) : String(existing.body);
+        if (!heading || heading.length < 2) {
+          return jsonResponse({ error: 'Notice heading cannot be empty.' }, 400);
+        }
+        if (!noticeBody) {
+          return jsonResponse({ error: 'Notice message cannot be empty.' }, 400);
+        }
+
+        let nextBanner = String(existing.banner_image || '');
+        if (body.bannerImage !== undefined) {
+          const bannerRes = sanitizeBannerImage(body.bannerImage);
+          if (bannerRes.error) return jsonResponse({ error: bannerRes.error }, 400);
+          nextBanner = bannerRes.value;
+        }
+
+        let nextAttachmentsJson = String(existing.attachments_json || '[]');
+        if (body.attachments !== undefined) {
+          const attRes = sanitizeAttachments(body.attachments);
+          if (attRes.error) return jsonResponse({ error: attRes.error }, 400);
+          nextAttachmentsJson = JSON.stringify(attRes.value);
+        }
+
+        const nextTaggedJson =
+          body.taggedUsers !== undefined
+            ? JSON.stringify(sanitizeTaggedUsers(body.taggedUsers))
+            : String(existing.tagged_users_json || '[]');
+
+        const now = new Date().toISOString();
+        const editorName = String(auth.dbUser.full_name || auth.claims.fullName || auth.claims.username);
+        // Any Admin edit marks the notice with distinct Admin-edited styling and explicit caption
+        const nextIsAdminEdited = isAdmin ? 1 : Number(existing.is_admin_edited || 0);
+
+        await ctx.db
+          .prepare(
+            `UPDATE church_notices
+             SET heading = ?, body = ?, banner_image = ?, attachments_json = ?, tagged_users_json = ?,
+                 edited_at = ?, edited_by_user_id = ?, edited_by_name = ?, edited_by_role = ?,
+                 is_admin_edited = ?, updated_at = ?
+             WHERE tenant_id = ? AND sync_id = ?`
+          )
+          .bind(
+            heading,
+            noticeBody,
+            nextBanner,
+            nextAttachmentsJson,
+            nextTaggedJson,
+            now,
+            auth.claims.userId,
+            editorName,
+            auth.claims.role,
+            nextIsAdminEdited,
+            now,
+            auth.claims.tenantId,
+            noticeSyncId
+          )
+          .run();
+
+        const updated = await ctx.db
+          .prepare('SELECT * FROM church_notices WHERE tenant_id = ? AND sync_id = ?')
+          .bind(auth.claims.tenantId, noticeSyncId)
+          .first<Record<string, unknown>>();
+
+        ctx.onTenantDataChanged?.(auth.claims.tenantId, 'notice_updated');
+        return jsonResponse({ notice: formatNoticeRow(updated!) });
+      }
+
+      // DELETE /api/notices/:syncId (Original Composer OR Admin only)
+      if (segments.length === 1 && method === 'DELETE') {
+        const auth = await authenticateRequest(request, ctx);
+        if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
+
+        const existing = await ctx.db
+          .prepare('SELECT author_user_id FROM church_notices WHERE tenant_id = ? AND sync_id = ? AND deleted_at IS NULL')
+          .bind(auth.claims.tenantId, noticeSyncId)
+          .first<{ author_user_id?: string }>();
+
+        if (!existing) return jsonResponse({ error: 'Notice not found.' }, 404);
+        if (String(existing.author_user_id) !== auth.claims.userId && auth.claims.role !== 'admin') {
+          return jsonResponse(
+            { error: 'Forbidden: Only the original composer or a Church Admin can delete this notice.' },
+            403
+          );
+        }
+
+        const now = new Date().toISOString();
+        await ctx.db
+          .prepare('UPDATE church_notices SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?')
+          .bind(now, now, auth.claims.tenantId, noticeSyncId)
+          .run();
+        await ctx.db
+          .prepare('UPDATE notice_replies SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND notice_sync_id = ?')
+          .bind(now, now, auth.claims.tenantId, noticeSyncId)
+          .run();
+
+        ctx.onTenantDataChanged?.(auth.claims.tenantId, 'notice_deleted');
+        return jsonResponse({ deleted: true, syncId: noticeSyncId });
+      }
+
+      // POST /api/notices/:syncId/like (Any authenticated workspace member)
+      if (segments.length === 2 && segments[1] === 'like' && method === 'POST') {
+        const auth = await authenticateRequest(request, ctx);
+        if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
+
+        const existing = await ctx.db
+          .prepare('SELECT likes_json FROM church_notices WHERE tenant_id = ? AND sync_id = ? AND deleted_at IS NULL')
+          .bind(auth.claims.tenantId, noticeSyncId)
+          .first<{ likes_json?: string }>();
+
+        if (!existing) return jsonResponse({ error: 'Notice not found.' }, 404);
+
+        const currentLikes = safeParseJson<string[]>(existing.likes_json, []).filter(id => typeof id === 'string' && id.length > 0);
+        const likeSet = new Set(currentLikes);
+        let liked = false;
+        if (likeSet.has(auth.claims.userId)) {
+          likeSet.delete(auth.claims.userId);
+          liked = false;
+        } else {
+          likeSet.add(auth.claims.userId);
+          liked = true;
+        }
+        const nextLikes = Array.from(likeSet);
+        const now = new Date().toISOString();
+
+        await ctx.db
+          .prepare('UPDATE church_notices SET likes_json = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?')
+          .bind(JSON.stringify(nextLikes), now, auth.claims.tenantId, noticeSyncId)
+          .run();
+
+        ctx.onTenantDataChanged?.(auth.claims.tenantId, 'notice_liked');
+        return jsonResponse({ syncId: noticeSyncId, liked, likes: nextLikes, updatedAt: now });
+      }
+
+      // POST /api/notices/:syncId/replies (Any authenticated workspace member)
+      if (segments.length === 2 && segments[1] === 'replies' && method === 'POST') {
+        const auth = await authenticateRequest(request, ctx);
+        if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
+
+        const parentNotice = await ctx.db
+          .prepare('SELECT sync_id FROM church_notices WHERE tenant_id = ? AND sync_id = ? AND deleted_at IS NULL')
+          .bind(auth.claims.tenantId, noticeSyncId)
+          .first<{ sync_id?: string }>();
+
+        if (!parentNotice) return jsonResponse({ error: 'Notice not found.' }, 404);
+
+        const body = await readJsonBody(request);
+        if (!body) return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+
+        const replyBody = String(body.body || '').trim().slice(0, 4000);
+        if (!replyBody) return jsonResponse({ error: 'Reply message cannot be empty.' }, 400);
+
+        const taggedUsers = sanitizeTaggedUsers(body.taggedUsers);
+        const rawSyncId = typeof body.syncId === 'string' ? body.syncId.trim() : '';
+        const replySyncId = rawSyncId && /^[a-zA-Z0-9_-]{8,128}$/.test(rawSyncId) ? rawSyncId : crypto.randomUUID();
+        const now = new Date().toISOString();
+        const authorName = String(auth.dbUser.full_name || auth.claims.fullName || auth.claims.username);
+        const authorAvatar = String(auth.dbUser.profile_image || '');
+
+        await ctx.db
+          .prepare(
+            `INSERT INTO notice_replies
+             (sync_id, tenant_id, notice_sync_id, body, tagged_users_json,
+              author_user_id, author_name, author_role, author_avatar, created_at, updated_at, deleted_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+          )
+          .bind(
+            replySyncId,
+            auth.claims.tenantId,
+            noticeSyncId,
+            replyBody,
+            JSON.stringify(taggedUsers),
+            auth.claims.userId,
+            authorName,
+            auth.claims.role,
+            authorAvatar,
+            now,
+            now
+          )
+          .run();
+
+        const created = await ctx.db
+          .prepare('SELECT * FROM notice_replies WHERE tenant_id = ? AND sync_id = ?')
+          .bind(auth.claims.tenantId, replySyncId)
+          .first<Record<string, unknown>>();
+
+        ctx.onTenantDataChanged?.(auth.claims.tenantId, 'notice_reply_created');
+        return jsonResponse({ reply: formatNoticeReplyRow(created!) }, 201);
+      }
+
+      // DELETE /api/notices/:syncId/replies/:replySyncId (Reply author OR Admin)
+      if (segments.length === 3 && segments[1] === 'replies' && method === 'DELETE') {
+        const auth = await authenticateRequest(request, ctx);
+        if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
+
+        const replySyncId = segments[2];
+        const existingReply = await ctx.db
+          .prepare('SELECT author_user_id FROM notice_replies WHERE tenant_id = ? AND notice_sync_id = ? AND sync_id = ? AND deleted_at IS NULL')
+          .bind(auth.claims.tenantId, noticeSyncId, replySyncId)
+          .first<{ author_user_id?: string }>();
+
+        if (!existingReply) return jsonResponse({ error: 'Reply not found.' }, 404);
+        if (String(existingReply.author_user_id) !== auth.claims.userId && auth.claims.role !== 'admin') {
+          return jsonResponse({ error: 'Forbidden: Only the reply author or a Church Admin can delete this reply.' }, 403);
+        }
+
+        const now = new Date().toISOString();
+        await ctx.db
+          .prepare('UPDATE notice_replies SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?')
+          .bind(now, now, auth.claims.tenantId, replySyncId)
+          .run();
+
+        ctx.onTenantDataChanged?.(auth.claims.tenantId, 'notice_reply_deleted');
+        return jsonResponse({ deleted: true, syncId: replySyncId });
+      }
     }
 
     // 11. Tenant Data Wipe (Admin Only)
@@ -1844,7 +2864,10 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       await ctx.db.prepare('UPDATE study_notes SET deleted_at = ?, updated_at = ? WHERE tenant_id = ?').bind(now, now, tenantId).run();
       await ctx.db.prepare('UPDATE study_topics SET deleted_at = ?, updated_at = ? WHERE tenant_id = ?').bind(now, now, tenantId).run();
       await ctx.db.prepare('UPDATE reading_progress SET deleted_at = ?, updated_at = ? WHERE tenant_id = ?').bind(now, now, tenantId).run();
+      await ctx.db.prepare('UPDATE church_notices SET deleted_at = ?, updated_at = ? WHERE tenant_id = ?').bind(now, now, tenantId).run();
+      await ctx.db.prepare('UPDATE notice_replies SET deleted_at = ?, updated_at = ? WHERE tenant_id = ?').bind(now, now, tenantId).run();
 
+      ctx.onTenantDataChanged?.(tenantId, 'wipe');
       return jsonResponse({ ok: true, wipedAt: now });
     }
 

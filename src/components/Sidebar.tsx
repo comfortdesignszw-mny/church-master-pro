@@ -1,5 +1,5 @@
 import { Link, useLocation } from "react-router-dom";
-import { LayoutDashboard, Users, Calendar, Wallet, Settings, BookOpen, X, Cloud, CloudOff } from "lucide-react";
+import { LayoutDashboard, Users, Calendar, Wallet, Settings, BookOpen, Megaphone, X, Cloud, CloudOff, AlertCircle } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db } from "@/db";
@@ -10,6 +10,7 @@ const navigation = [
   { name: 'Members', href: '/members', icon: Users },
   { name: 'Events', href: '/events', icon: Calendar },
   { name: 'Accounting', href: '/accounting', icon: Wallet },
+  { name: 'Notice Board', href: '/notices', icon: Megaphone },
   { name: 'Bible Study', href: '/bible-study', icon: BookOpen },
   { name: 'Settings', href: '/settings', icon: Settings },
 ];
@@ -96,7 +97,7 @@ export function Sidebar({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen: (op
                     ? 'bg-amber-500'
                     : syncState.status === 'error'
                       ? 'bg-rose-500'
-                      : 'bg-emerald-500 animate-pulse'
+                      : 'bg-emerald-500'
                 }`} />
                 <span className="text-[9px] md:text-[10px] uppercase tracking-tighter text-slate-500 font-bold">
                   {isLocalSandbox ? 'Local Sandbox' : 'Cloudflare D1 Sync'}
@@ -104,20 +105,29 @@ export function Sidebar({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen: (op
               </div>
               {isLocalSandbox || isOfflineSession || syncState.status === 'offline' ? (
                 <CloudOff className="w-3 h-3 text-amber-500" />
+              ) : syncState.status === 'error' ? (
+                <AlertCircle className="w-3 h-3 text-rose-400" />
               ) : (
                 <Cloud className="w-3 h-3 text-emerald-400" />
               )}
             </div>
-            <p className="text-[10px] md:text-xs text-slate-400 truncate">
+            <p
+              className={`text-[10px] md:text-xs truncate ${
+                syncState.status === 'error' ? 'text-rose-400' : 'text-slate-400'
+              }`}
+              title={syncState.errorMessage || undefined}
+            >
               {isLocalSandbox
                 ? 'Offline Standalone Mode'
                 : syncState.status === 'syncing'
                   ? 'Syncing workspace...'
-                  : syncState.pendingCount > 0
-                    ? `${syncState.pendingCount} pending change(s)`
-                    : syncState.lastSyncedAt
-                      ? 'Workspace Synchronized'
-                      : 'Multi-Tenant Connected'}
+                  : syncState.status === 'error'
+                    ? syncState.errorMessage || 'Sync failed — click Retry'
+                    : syncState.pendingCount > 0
+                      ? `${syncState.pendingCount} pending change(s)`
+                      : syncState.lastSyncedAt
+                        ? 'Workspace Synchronized'
+                        : 'Multi-Tenant Connected'}
             </p>
           </div>
         </div>

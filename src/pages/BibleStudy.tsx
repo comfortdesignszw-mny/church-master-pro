@@ -112,13 +112,17 @@ export function BibleStudy() {
   const editorRef = useRef<HTMLDivElement>(null);
   const activeNote = notes.find(n => n.id === activeNoteId);
 
-  // Purge legacy incomplete SEED records and ensure King James Version (KJV) is hydrated by default
+  // Purge legacy incomplete SEED records and sync shared workspace Bibles before auto-hydrating KJV
   useEffect(() => {
     const ensureDefaultKjv = async () => {
       await db.bible_versions.where('versionAbbreviation').equals("SEED").delete();
 
       if (didAutoHydrateKjvRef.current) return;
       didAutoHydrateKjvRef.current = true;
+
+      if (!isLocalSandbox && navigator.onLine) {
+        await syncNow({ forceFull: true }).catch(() => {});
+      }
 
       const hasKjv = await db.bible_versions.where('versionAbbreviation').equals("KJV").first();
       if (!hasKjv) {
@@ -269,8 +273,7 @@ export function BibleStudy() {
 
       const existing = await db.bible_versions.where('versionAbbreviation').equals(versionAbbr).first();
       const targetSyncId = existing?.syncId || `bible-${versionAbbr.toLowerCase()}`;
-      await db.bible_versions.where('versionAbbreviation').equals(versionAbbr).delete();
-      await db.bible_versions.add({
+      const recordData = {
         syncId: targetSyncId,
         versionId: versionAbbr,
         versionAbbreviation: versionAbbr,
@@ -278,12 +281,17 @@ export function BibleStudy() {
         language,
         booksData: parsedBooks,
         updatedAt: new Date().toISOString()
-      });
+      };
+      if (existing?.id !== undefined) {
+        await db.bible_versions.update(existing.id, recordData);
+      } else {
+        await db.bible_versions.add(recordData);
+      }
 
       setDownloadProgress(-1);
       setHydratingAbbr(null);
       setSelectedVersionId(versionAbbr);
-      triggerAlert(`${versionAbbr} Bible downloaded for offline access & queued for cloud sync!`, "success");
+      triggerAlert(`${versionAbbr} Bible downloaded & shared for every member in this workspace!`, "success");
       if (!isLocalSandbox) {
         void syncNow();
       }
@@ -380,8 +388,7 @@ export function BibleStudy() {
         setDownloadProgress(95);
 
         const existing = await db.bible_versions.where('versionAbbreviation').equals(versionAbbr).first();
-        await db.bible_versions.where('versionAbbreviation').equals(versionAbbr).delete();
-        await db.bible_versions.add({
+        const backupRecord = {
           syncId: existing?.syncId || `bible-${versionAbbr.toLowerCase()}`,
           versionId: versionAbbr,
           versionAbbreviation: versionAbbr,
@@ -389,12 +396,20 @@ export function BibleStudy() {
           language,
           booksData: fallbackBooks,
           updatedAt: new Date().toISOString()
-        });
+        };
+        if (existing?.id !== undefined) {
+          await db.bible_versions.update(existing.id, backupRecord);
+        } else {
+          await db.bible_versions.add(backupRecord);
+        }
 
         setSelectedVersionId(versionAbbr);
         setDownloadProgress(-1);
         setHydratingAbbr(null);
         triggerAlert(`${versionAbbr} built locally for offline use. Connect to internet to re-download the complete edition.`, "success");
+        if (!isLocalSandbox) {
+          void syncNow();
+        }
       } catch (compileErr: any) {
         console.error("Local compilation failed:", compileErr);
         setDownloadProgress(-1);
@@ -625,9 +640,9 @@ export function BibleStudy() {
       triggerAlert("Sign into a Cloud Church Workspace to sync Bible modules across devices.", "info");
       return;
     }
-    triggerAlert("Syncing hydrated Bible translations with cloud database...", "info");
-    await syncNow();
-    triggerAlert("Bible translations & study data synced with Cloudflare D1.", "success");
+    triggerAlert("Syncing shared workspace Bible translations with cloud database...", "info");
+    await syncNow({ forceFull: true });
+    triggerAlert("All workspace Bible translations synced with cloud database.", "success");
   };
 
   // Export active note to PDF
@@ -801,59 +816,59 @@ export function BibleStudy() {
               )}
             </div>
 
-            {/* Offline Loader: Setup Manager Downloads */}
-            {permissions.canWriteBibleStudy && (
-              <div className="border-t border-midnight-800 pt-4 space-y-3">
-                <div className="flex justify-between items-center">
-                  <p className="text-[10px] font-bold uppercase tracking-widest text-slate-500">Download & Sync Versions</p>
+            {/* Shared Workspace Loader: Available to Every User in the Workspace */}
+            <div className="border-t border-midnight-800 pt-4 space-y-3">
+              <div className="flex justify-between items-center gap-2">
+                <p className="text-[10px] font-bold uppercase tracking-widest text-slate-500">Download &amp; Share Versions</p>
+                {permissions.canWriteBibleStudy && (
                   <button onClick={handleResetBibles} className="text-[10px] font-bold text-rose-500 hover:text-rose-400 bg-rose-500/10 hover:bg-rose-500/20 px-2 py-0.5 rounded transition cursor-pointer">
                     Reset Bibles
                   </button>
-                </div>
-                
-                {downloadProgress !== -1 && (
-                  <div className="space-y-1.5 p-3.5 bg-midnight-950 border border-midnight-800 rounded-lg">
-                    <div className="flex justify-between text-[11px] font-bold text-gold-500 uppercase tracking-widest">
-                      <span>Hydrating {hydratingAbbr || 'Bible'}...</span>
-                      <span>{downloadProgress}%</span>
-                    </div>
-                    <div className="w-full bg-midnight-900 rounded-full h-1.5 overflow-hidden">
-                      <div className="bg-gold-500 h-full transition-all duration-300" style={{ width: `${downloadProgress}%` }}></div>
-                    </div>
-                  </div>
                 )}
-
-                <div className="grid grid-cols-1 gap-2 max-h-[260px] overflow-y-auto pr-1 custom-scrollbar">
-                  {BIBLE_PRESET_CDNS.map(preset => {
-                    const isInstalled = installedVersions.some(v => v.versionAbbreviation === preset.abbr || v.versionId === preset.abbr);
-                    if (isInstalled) return null;
-
-                    return (
-                      <button
-                        key={preset.abbr}
-                        disabled={downloadProgress !== -1}
-                        onClick={() => handleDownloadBible(preset.abbr, preset.name, preset.url, preset.language)}
-                        className="w-full py-2 px-3 bg-midnight-950 hover:bg-midnight-800 active:scale-98 border border-midnight-800 rounded-lg text-[10px] text-slate-300 hover:text-white transition flex items-center justify-between gap-2 font-semibold disabled:opacity-50 cursor-pointer"
-                      >
-                        <div className="text-left min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <span className="font-mono text-gold-500 text-xs font-bold">{preset.abbr}</span>
-                            <span className="text-[9px] px-1.5 py-0.2 bg-midnight-900 border border-midnight-700 rounded text-slate-400">
-                              {preset.language}
-                            </span>
-                          </div>
-                          <p className="text-[10px] text-slate-500 truncate">{preset.name}</p>
-                        </div>
-                        <span className="flex items-center gap-1 hover:underline shrink-0 text-gold-400">
-                          <Download className="w-3 h-3 text-gold-500" />
-                          Hydrate
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
               </div>
-            )}
+
+              {downloadProgress !== -1 && (
+                <div className="space-y-1.5 p-3.5 bg-midnight-950 border border-midnight-800 rounded-lg">
+                  <div className="flex justify-between text-[11px] font-bold text-gold-500 uppercase tracking-widest">
+                    <span>Hydrating {hydratingAbbr || 'Bible'}...</span>
+                    <span>{downloadProgress}%</span>
+                  </div>
+                  <div className="w-full bg-midnight-900 rounded-full h-1.5 overflow-hidden">
+                    <div className="bg-gold-500 h-full transition-all duration-300" style={{ width: `${downloadProgress}%` }}></div>
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 gap-2 max-h-[260px] overflow-y-auto pr-1 custom-scrollbar">
+                {BIBLE_PRESET_CDNS.map(preset => {
+                  const isInstalled = installedVersions.some(v => v.versionAbbreviation === preset.abbr || v.versionId === preset.abbr);
+                  if (isInstalled) return null;
+
+                  return (
+                    <button
+                      key={preset.abbr}
+                      disabled={downloadProgress !== -1}
+                      onClick={() => handleDownloadBible(preset.abbr, preset.name, preset.url, preset.language)}
+                      className="w-full py-2 px-3 bg-midnight-950 hover:bg-midnight-800 active:scale-98 border border-midnight-800 rounded-lg text-[10px] text-slate-300 hover:text-white transition flex items-center justify-between gap-2 font-semibold disabled:opacity-50 cursor-pointer"
+                    >
+                      <div className="text-left min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono text-gold-500 text-xs font-bold">{preset.abbr}</span>
+                          <span className="text-[9px] px-1.5 py-0.2 bg-midnight-900 border border-midnight-700 rounded text-slate-400">
+                            {preset.language}
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-slate-500 truncate">{preset.name}</p>
+                      </div>
+                      <span className="flex items-center gap-1 hover:underline shrink-0 text-gold-400">
+                        <Download className="w-3 h-3 text-gold-500" />
+                        Hydrate
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           </div>
 
           {/* Bookmarks Section */}

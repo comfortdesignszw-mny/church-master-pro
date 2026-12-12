@@ -2,7 +2,7 @@ export interface AppAlertItem {
   id: string;
   title: string;
   body: string;
-  category: 'bible' | 'event' | 'birthday' | 'system';
+  category: 'bible' | 'event' | 'birthday' | 'notice' | 'system';
   route: string;
   createdAt: string;
   read: boolean;

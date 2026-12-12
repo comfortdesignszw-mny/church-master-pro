@@ -211,3 +211,56 @@ CREATE TABLE IF NOT EXISTS bible_version_chunks (
   chunk_data TEXT NOT NULL,
   PRIMARY KEY (tenant_id, version_sync_id, chunk_index)
 );
+
+CREATE TABLE IF NOT EXISTS server_secrets (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS church_notices (
+  sync_id TEXT NOT NULL,
+  tenant_id TEXT NOT NULL,
+  heading TEXT NOT NULL,
+  body TEXT NOT NULL,
+  banner_image TEXT DEFAULT '',
+  attachments_json TEXT DEFAULT '[]',
+  tagged_users_json TEXT DEFAULT '[]',
+  likes_json TEXT DEFAULT '[]',
+  author_user_id TEXT NOT NULL,
+  author_name TEXT NOT NULL,
+  author_role TEXT NOT NULL,
+  author_avatar TEXT DEFAULT '',
+  created_at TEXT NOT NULL,
+  edited_at TEXT DEFAULT NULL,
+  edited_by_user_id TEXT DEFAULT NULL,
+  edited_by_name TEXT DEFAULT NULL,
+  edited_by_role TEXT DEFAULT NULL,
+  is_admin_edited INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT DEFAULT NULL,
+  PRIMARY KEY (tenant_id, sync_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_church_notices_tenant_updated ON church_notices(tenant_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_church_notices_tenant_created ON church_notices(tenant_id, created_at);
+
+CREATE TABLE IF NOT EXISTS notice_replies (
+  sync_id TEXT NOT NULL,
+  tenant_id TEXT NOT NULL,
+  notice_sync_id TEXT NOT NULL,
+  body TEXT NOT NULL,
+  tagged_users_json TEXT DEFAULT '[]',
+  author_user_id TEXT NOT NULL,
+  author_name TEXT NOT NULL,
+  author_role TEXT NOT NULL,
+  author_avatar TEXT DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  deleted_at TEXT DEFAULT NULL,
+  PRIMARY KEY (tenant_id, sync_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_notice_replies_tenant_updated ON notice_replies(tenant_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_notice_replies_notice ON notice_replies(tenant_id, notice_sync_id);
+

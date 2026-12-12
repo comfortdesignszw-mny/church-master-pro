@@ -345,6 +345,8 @@ export function Settings() {
         study_notes: await db.study_notes.toArray(),
         study_topics: await db.study_topics.toArray(),
         reading_progress: await db.reading_progress.toArray(),
+        church_notices: await db.church_notices.toArray(),
+        notice_replies: await db.notice_replies.toArray(),
         exportTimestamp: new Date().toISOString(),
         version: "2026.2"
       };
@@ -402,7 +404,9 @@ export function Settings() {
             db.bible_interactions,
             db.study_notes,
             db.study_topics,
-            db.reading_progress
+            db.reading_progress,
+            db.church_notices,
+            db.notice_replies
           ],
           async () => {
             await db.members.clear();
@@ -414,6 +418,8 @@ export function Settings() {
             await db.study_notes.clear();
             await db.study_topics.clear();
             await db.reading_progress.clear();
+            await db.church_notices.clear();
+            await db.notice_replies.clear();
 
             if (Array.isArray(backupObj.members)) await db.members.bulkPut(backupObj.members);
             if (Array.isArray(backupObj.events)) await db.events.bulkPut(backupObj.events);
@@ -424,6 +430,8 @@ export function Settings() {
             if (Array.isArray(backupObj.study_notes)) await db.study_notes.bulkPut(backupObj.study_notes);
             if (Array.isArray(backupObj.study_topics)) await db.study_topics.bulkPut(backupObj.study_topics);
             if (Array.isArray(backupObj.reading_progress)) await db.reading_progress.bulkPut(backupObj.reading_progress);
+            if (Array.isArray(backupObj.church_notices)) await db.church_notices.bulkPut(backupObj.church_notices);
+            if (Array.isArray(backupObj.notice_replies)) await db.notice_replies.bulkPut(backupObj.notice_replies);
           }
         );
 
@@ -490,6 +498,8 @@ export function Settings() {
             db.study_notes,
             db.study_topics,
             db.reading_progress,
+            db.church_notices,
+            db.notice_replies,
             db.sync_outbox,
             db.sync_meta
           ],
@@ -503,6 +513,8 @@ export function Settings() {
             await db.study_notes.clear();
             await db.study_topics.clear();
             await db.reading_progress.clear();
+            await db.church_notices.clear();
+            await db.notice_replies.clear();
             await db.sync_outbox.clear();
             await db.sync_meta.clear();
           }
@@ -741,7 +753,7 @@ export function Settings() {
                   <p className="text-slate-400 leading-relaxed">
                     {isLocalSandbox
                       ? "You are currently in Local Offline Sandbox mode. Create or sign into a Church Workspace to enable multi-user RBAC accounts and Cloudflare D1 cloud sync."
-                      : "Your workspace session stays active continuously while using the app, and only requires your 4-digit PIN to resume if closed or inactive for more than 60 minutes. Church Admins can reset PINs or adjust roles in the User Accounts panel above."}
+                      : "Your signed-in session stays active continuously across visits with a 30-day rolling session cookie until you choose to sign out. Church Admins can reset PINs or adjust roles in the User Accounts panel above."}
                   </p>
                   <div className="flex flex-wrap gap-1.5 pt-2">
                     <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${permissions.canWriteMembers ? 'bg-emerald-950/50 border-emerald-500/20 text-emerald-400' : 'bg-midnight-900 border-midnight-800 text-slate-500'}`}>
@@ -755,6 +767,9 @@ export function Settings() {
                     </span>
                     <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${permissions.canWriteAccounting ? 'bg-emerald-950/50 border-emerald-500/20 text-emerald-400' : 'bg-midnight-900 border-midnight-800 text-slate-500'}`}>
                       Accounting: {permissions.canWriteAccounting ? 'Full Access' : 'Read-Only'}
+                    </span>
+                    <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${permissions.canWriteNotices ? 'bg-emerald-950/50 border-emerald-500/20 text-emerald-400' : 'bg-midnight-900 border-midnight-800 text-slate-500'}`}>
+                      Notice Board: {permissions.canWriteNotices ? 'Post & Manage' : 'Read, Like & Reply'}
                     </span>
                     <span className={`px-2 py-0.5 rounded text-[10px] font-bold border ${permissions.canWriteBibleStudy ? 'bg-emerald-950/50 border-emerald-500/20 text-emerald-400' : 'bg-midnight-900 border-midnight-800 text-slate-500'}`}>
                       Bible Study: {permissions.canWriteBibleStudy ? 'Full CRUD' : 'Read-Only'}

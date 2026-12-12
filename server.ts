@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   ensureSchema,
   handleApiRequest,
+  verifyRequestAuth,
   type D1DatabaseLike,
   type D1PreparedStatementLike
 } from './server/core.ts';
@@ -170,44 +171,122 @@ async function startServer() {
     'expect'
   ]);
 
+  const tenantSseClients = new Map<string, Set<express.Response>>();
+  const broadcastTenantChange = (tenantId: string, kind: string) => {
+    const clients = tenantSseClients.get(tenantId);
+    if (!clients || clients.size === 0) return;
+    const payload = `event: sync\ndata: ${JSON.stringify({ kind, ts: new Date().toISOString() })}\n\n`;
+    for (const client of clients) {
+      try {
+        client.write(payload);
+      } catch {
+        clients.delete(client);
+      }
+    }
+    if (clients.size === 0) {
+      tenantSseClients.delete(tenantId);
+    }
+  };
+
+  const buildWebRequest = (req: express.Request): Request => {
+    const forwardedProto = req.get('x-forwarded-proto')?.split(',')[0]?.trim();
+    const protocol = forwardedProto === 'https' || forwardedProto === 'http' ? forwardedProto : (req.protocol || 'http');
+    const host = req.get('x-forwarded-host')?.split(',')[0]?.trim() || req.get('host') || 'localhost:3000';
+    let fullUrl = `http://localhost:3000${req.originalUrl}`;
+    try {
+      fullUrl = new URL(`${protocol}://${host}${req.originalUrl}`).toString();
+    } catch {
+      fullUrl = `http://localhost:3000${req.originalUrl}`;
+    }
+
+    const headers = new Headers();
+    for (const [key, value] of Object.entries(req.headers)) {
+      if (HOP_BY_HOP_HEADERS.has(key.toLowerCase())) continue;
+      if (typeof value === 'string') {
+        headers.set(key, value);
+      } else if (Array.isArray(value)) {
+        headers.set(key, value.join(', '));
+      }
+    }
+
+    const hasBody = !['GET', 'HEAD'].includes(req.method.toUpperCase());
+    const bodyBuffer =
+      hasBody && Buffer.isBuffer(req.body) && req.body.length > 0
+        ? new Uint8Array(req.body)
+        : undefined;
+
+    return new Request(fullUrl, {
+      method: req.method,
+      headers,
+      body: bodyBuffer
+    });
+  };
+
+  // Authenticated tenant-scoped SSE feed so connected devices pull changes immediately
+  app.get('/api/sync/stream', async (req, res) => {
+    try {
+      const webRequest = buildWebRequest(req);
+      const auth = await verifyRequestAuth(webRequest, {
+        db: dbAdapter,
+        engine,
+        sessionSecret: process.env.SESSION_SECRET
+      });
+      if (!auth) {
+        res.status(401).json({ error: 'Unauthorized' });
+        return;
+      }
+
+      const tenantId = auth.claims.tenantId;
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-store, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders?.();
+      res.write(`event: connected\ndata: ${JSON.stringify({ tenantId, ts: new Date().toISOString() })}\n\n`);
+
+      let clients = tenantSseClients.get(tenantId);
+      if (!clients) {
+        clients = new Set();
+        tenantSseClients.set(tenantId, clients);
+      }
+      clients.add(res);
+
+      const heartbeat = setInterval(() => {
+        try {
+          res.write(': ping\n\n');
+        } catch {
+          clearInterval(heartbeat);
+          clients?.delete(res);
+        }
+      }, 25000);
+
+      req.on('close', () => {
+        clearInterval(heartbeat);
+        const set = tenantSseClients.get(tenantId);
+        if (set) {
+          set.delete(res);
+          if (set.size === 0) {
+            tenantSseClients.delete(tenantId);
+          }
+        }
+      });
+    } catch (err) {
+      console.error('[SSE /api/sync/stream error]', err);
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Internal server error' });
+      }
+    }
+  });
+
   app.all('/api/*', async (req, res) => {
     try {
-      const forwardedProto = req.get('x-forwarded-proto')?.split(',')[0]?.trim();
-      const protocol = forwardedProto === 'https' || forwardedProto === 'http' ? forwardedProto : (req.protocol || 'http');
-      const host = req.get('x-forwarded-host')?.split(',')[0]?.trim() || req.get('host') || 'localhost:3000';
-      let fullUrl = `http://localhost:3000${req.originalUrl}`;
-      try {
-        fullUrl = new URL(`${protocol}://${host}${req.originalUrl}`).toString();
-      } catch {
-        fullUrl = `http://localhost:3000${req.originalUrl}`;
-      }
-
-      const headers = new Headers();
-      for (const [key, value] of Object.entries(req.headers)) {
-        if (HOP_BY_HOP_HEADERS.has(key.toLowerCase())) continue;
-        if (typeof value === 'string') {
-          headers.set(key, value);
-        } else if (Array.isArray(value)) {
-          headers.set(key, value.join(', '));
-        }
-      }
-
-      const hasBody = !['GET', 'HEAD'].includes(req.method.toUpperCase());
-      const bodyBuffer =
-        hasBody && Buffer.isBuffer(req.body) && req.body.length > 0
-          ? new Uint8Array(req.body)
-          : undefined;
-
-      const webRequest = new Request(fullUrl, {
-        method: req.method,
-        headers,
-        body: bodyBuffer
-      });
+      const webRequest = buildWebRequest(req);
 
       const webResponse = await handleApiRequest(webRequest, {
         db: dbAdapter,
         engine,
-        sessionSecret: process.env.SESSION_SECRET
+        sessionSecret: process.env.SESSION_SECRET,
+        onTenantDataChanged: broadcastTenantChange
       });
 
       res.status(webResponse.status);
