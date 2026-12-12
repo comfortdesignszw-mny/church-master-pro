@@ -51,6 +51,7 @@ import {
 import { dispatchPushNotification, requestPushPermission } from '@/lib/notifications';
 import { broadcastWorkspaceSyncEvent } from '@/lib/sync';
 import { useDailyBibleVerse } from '@/lib/verseOfTheDay';
+import { VerseShareModal } from '@/components/VerseShareModal';
 
 interface DirectoryPerson {
   key: string;
@@ -274,6 +275,7 @@ export function NoticeBoard() {
   const dailyVerse = useDailyBibleVerse(tenant?.id);
   const [votdMinimized, setVotdMinimized] = useState(false);
   const [votdCopied, setVotdCopied] = useState(false);
+  const [votdShareOpen, setVotdShareOpen] = useState(false);
 
   const repliesByNotice = useMemo(() => {
     const map = new Map<string, NoticeReply[]>();
@@ -2165,31 +2167,50 @@ export function NoticeBoard() {
         </div>
       )}
 
-      {/* Floating Daily Verse of the Day Banner (Unified across Dashboard & Notices, stays all day) */}
+      {/* Compact Floating Daily Verse of the Day Banner (Unified across Dashboard & Notices) */}
       {votdMinimized ? (
-        <button
-          type="button"
-          onClick={() => setVotdMinimized(false)}
-          className="fixed bottom-4 right-4 z-30 inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-gold-500/40 bg-midnight-900/92 backdrop-blur-md text-xs font-semibold text-gold-400 shadow-lg hover:bg-midnight-800 transition cursor-pointer"
-          aria-label="Show Verse of the Day"
-        >
-          <Sparkles className="w-3.5 h-3.5 shrink-0" />
-          <span>Verse of the Day · {dailyVerse.reference}</span>
-        </button>
+        <div className="fixed bottom-3 right-3 z-30 inline-flex items-center gap-1 rounded-lg border border-gold-500/40 bg-midnight-900/95 backdrop-blur-md shadow-lg px-2.5 py-1.5">
+          <button
+            type="button"
+            onClick={() => setVotdMinimized(false)}
+            className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-gold-400 hover:text-gold-300 transition cursor-pointer whitespace-nowrap"
+            aria-label="Show Verse of the Day"
+          >
+            <Sparkles className="w-3 h-3 shrink-0" />
+            <span>Verse · {dailyVerse.reference}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setVotdShareOpen(true)}
+            className="p-1 rounded text-slate-300 hover:text-gold-400 hover:bg-midnight-800 transition cursor-pointer"
+            title="Share Verse of the Day"
+            aria-label="Share Verse of the Day"
+          >
+            <Share2 className="w-3 h-3" />
+          </button>
+        </div>
       ) : (
         <aside
           aria-label="Verse of the Day"
-          className="fixed bottom-4 right-4 z-30 w-[calc(100vw-2rem)] sm:w-[360px] rounded-xl border border-gold-500/35 bg-midnight-900/92 backdrop-blur-md shadow-[0_14px_36px_rgba(2,6,23,0.72)] px-4 py-3 transition-all duration-300"
+          className="fixed bottom-3 right-3 z-30 w-[calc(100vw-1.5rem)] sm:w-[272px] rounded-lg border border-gold-500/35 bg-midnight-900/95 backdrop-blur-md shadow-[0_12px_30px_rgba(2,6,23,0.68)] px-3 py-2 transition-all duration-200"
         >
-          <div className="flex items-start justify-between gap-2 mb-1.5">
-            <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-gold-400">
-              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+          <div className="flex items-center justify-between gap-1.5 mb-1">
+            <div className="inline-flex items-center gap-1 text-[11px] font-semibold text-gold-400 min-w-0 truncate">
+              <Sparkles className="w-3 h-3 shrink-0" />
               <span>Verse of the Day</span>
+              <span aria-hidden="true" className="text-slate-500">·</span>
+              <span className="text-[10px] font-normal text-slate-400 truncate">{dailyVerse.language}</span>
             </div>
-            <div className="flex items-center gap-1 shrink-0">
-              <span className="text-[10px] font-semibold text-slate-400 px-1.5 py-0.5 rounded bg-midnight-950/80 border border-midnight-800">
-                {dailyVerse.language}
-              </span>
+            <div className="flex items-center gap-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setVotdShareOpen(true)}
+                className="p-1 rounded text-slate-300 hover:text-gold-400 hover:bg-midnight-800 transition cursor-pointer"
+                title="Share Verse of the Day"
+                aria-label="Share Verse of the Day"
+              >
+                <Share2 className="w-3 h-3" />
+              </button>
               <button
                 type="button"
                 onClick={async () => {
@@ -2219,29 +2240,45 @@ export function NoticeBoard() {
             </div>
           </div>
 
-          <p className="text-xs text-slate-200 leading-relaxed line-clamp-3">
+          <p className="text-[11px] text-slate-200 leading-snug line-clamp-2">
             &ldquo;{dailyVerse.text}&rdquo;
           </p>
 
-          <div className="mt-2 flex items-center justify-between gap-2 text-[11px]">
+          <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px]">
             <span className="font-semibold text-gold-400 truncate">
               {dailyVerse.reference} · {dailyVerse.version}
             </span>
-            <button
-              type="button"
-              onClick={() =>
-                navigate(
-                  `/bible-study?book=${encodeURIComponent(dailyVerse.book)}&chapter=${dailyVerse.chapter}`
-                )
-              }
-              className="inline-flex items-center gap-1 text-slate-300 hover:text-gold-400 font-semibold transition shrink-0 cursor-pointer"
-            >
-              <BookOpen className="w-3 h-3" />
-              Read
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setVotdShareOpen(true)}
+                className="inline-flex items-center gap-1 text-gold-400 hover:text-gold-300 font-semibold transition cursor-pointer whitespace-nowrap"
+              >
+                Share
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  navigate(
+                    `/bible-study?book=${encodeURIComponent(dailyVerse.book)}&chapter=${dailyVerse.chapter}&verse=${dailyVerse.verse}&version=${encodeURIComponent(dailyVerse.version)}`
+                  )
+                }
+                className="inline-flex items-center gap-1 text-slate-300 hover:text-gold-400 font-semibold transition cursor-pointer whitespace-nowrap"
+              >
+                <BookOpen className="w-3 h-3" />
+                Read
+              </button>
+            </div>
           </div>
         </aside>
       )}
+
+      <VerseShareModal
+        verse={dailyVerse}
+        isOpen={votdShareOpen}
+        onClose={() => setVotdShareOpen(false)}
+        onSharedToNotices={(msg) => setFeedback({ type: 'success', text: msg })}
+      />
     </div>
   );
 }

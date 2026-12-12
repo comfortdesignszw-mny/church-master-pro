@@ -30,12 +30,25 @@ CREATE TABLE IF NOT EXISTS users (
   position TEXT DEFAULT '',
   is_active INTEGER NOT NULL DEFAULT 1,
   must_change_pin INTEGER NOT NULL DEFAULT 0,
+  pin_updated_at TEXT DEFAULT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE(tenant_id, username)
 );
 
 CREATE INDEX IF NOT EXISTS idx_users_tenant ON users(tenant_id);
+
+CREATE TABLE IF NOT EXISTS pin_resets (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  reset_type TEXT NOT NULL CHECK(reset_type IN ('first_login_reset', 'first_login_kept', 'user_self_change', 'admin_reset')),
+  initiated_by_user_id TEXT DEFAULT NULL,
+  status TEXT NOT NULL DEFAULT 'completed' CHECK(status IN ('pending', 'completed')),
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pin_resets_tenant_user ON pin_resets(tenant_id, user_id, created_at);
 
 CREATE TABLE IF NOT EXISTS members (
   sync_id TEXT NOT NULL,

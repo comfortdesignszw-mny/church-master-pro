@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { updateCachedOfflineAccountMetadata, useAuth, type UserRole, type WorkspaceUser } from '@/lib/auth';
+import { fetchWithRetry } from '@/lib/api';
 import {
   Users,
   UserPlus,
@@ -126,7 +127,7 @@ export function UserManagementPanel() {
     if (isLocalSandbox || !navigator.onLine) return;
     setLoading(true);
     try {
-      const res = await fetch('/api/users', {
+      const res = await fetchWithRetry('/api/users', {
         credentials: 'include',
         headers: buildAuthHeaders(false)
       });
@@ -236,7 +237,7 @@ export function UserManagementPanel() {
 
     setSubmittingCreate(true);
     try {
-      const res = await fetch('/api/users', {
+      const res = await fetchWithRetry('/api/users', {
         method: 'POST',
         credentials: 'include',
         headers: buildAuthHeaders(true),
@@ -297,7 +298,7 @@ export function UserManagementPanel() {
   const handleUpdateRole = async (target: WorkspaceUser, nextRole: UserRole) => {
     setFeedback(null);
     try {
-      const res = await fetch(`/api/users/${encodeURIComponent(target.id)}`, {
+      const res = await fetchWithRetry(`/api/users/${encodeURIComponent(target.id)}`, {
         method: 'PATCH',
         credentials: 'include',
         headers: buildAuthHeaders(true),
@@ -324,7 +325,7 @@ export function UserManagementPanel() {
   const handleToggleActive = async (target: WorkspaceUser) => {
     setFeedback(null);
     try {
-      const res = await fetch(`/api/users/${encodeURIComponent(target.id)}`, {
+      const res = await fetchWithRetry(`/api/users/${encodeURIComponent(target.id)}`, {
         method: 'PATCH',
         credentials: 'include',
         headers: buildAuthHeaders(true),
@@ -353,7 +354,7 @@ export function UserManagementPanel() {
       return;
     }
     try {
-      const res = await fetch(`/api/users/${encodeURIComponent(targetId)}`, {
+      const res = await fetchWithRetry(`/api/users/${encodeURIComponent(targetId)}`, {
         method: 'PATCH',
         credentials: 'include',
         headers: buildAuthHeaders(true),
@@ -387,7 +388,7 @@ export function UserManagementPanel() {
       return;
     }
     try {
-      const res = await fetch(`/api/users/${encodeURIComponent(target.id)}`, {
+      const res = await fetchWithRetry(`/api/users/${encodeURIComponent(target.id)}`, {
         method: 'DELETE',
         credentials: 'include',
         headers: buildAuthHeaders(false)

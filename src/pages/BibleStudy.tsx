@@ -86,11 +86,25 @@ export function BibleStudy() {
   const didAutoHydrateKjvRef = useRef(false);
 
   const [searchParams] = useSearchParams();
+  const [focusedDeepLinkVerse, setFocusedDeepLinkVerse] = useState<number | null>(null);
 
-  // Deep-linking helper to automatically load book/chapter if specified in the query parameters
+  // Deep-linking helper to automatically load book/chapter/verse/version from shared links
   useEffect(() => {
     const bookParam = searchParams.get("book");
     const chapterParam = searchParams.get("chapter");
+    const verseParam = searchParams.get("verse");
+    const versionParam = searchParams.get("version");
+
+    if (versionParam) {
+      const matchingVer = installedVersions.find(
+        v =>
+          v.versionAbbreviation.toUpperCase() === versionParam.toUpperCase() ||
+          v.versionId.toUpperCase() === versionParam.toUpperCase()
+      );
+      if (matchingVer) {
+        setSelectedVersionId(matchingVer.versionAbbreviation);
+      }
+    }
     if (bookParam) {
       setSelectedBook(bookParam);
     }
@@ -100,7 +114,18 @@ export function BibleStudy() {
         setSelectedChapter(chNum);
       }
     }
-  }, [searchParams]);
+    if (verseParam) {
+      const vNum = Number(verseParam);
+      if (!isNaN(vNum) && vNum > 0) {
+        setFocusedDeepLinkVerse(vNum);
+        setTimeout(() => {
+          document.getElementById(`bible-verse-${vNum}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+        }, 250);
+      }
+    } else {
+      setFocusedDeepLinkVerse(null);
+    }
+  }, [searchParams, installedVersions.length]);
 
   // Split-screen configuration
   const [showNotepad, setShowNotepad] = useState<boolean>(true);
@@ -1289,9 +1314,12 @@ export function BibleStudy() {
 
                     return (
                       <p
+                        id={`bible-verse-${verseNum}`}
                         key={idx}
                         onClick={(e) => handleVerseClick(e, idx)}
                         className={`text-slate-300 leading-relaxed text-sm relative p-2 rounded-lg cursor-pointer transition flex items-start gap-2 hover:bg-midnight-800/40 group ${highlightColor} ${
+                          focusedDeepLinkVerse === verseNum ? "ring-1 ring-gold-500/60 bg-gold-500/10" : ""
+                        } ${
                           bookmarked ? "border-r-2 border-dashed border-blue-500/40" : ""
                         }`}
                       >

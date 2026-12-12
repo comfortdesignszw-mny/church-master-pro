@@ -3,7 +3,9 @@ import { useAuth } from '@/lib/auth';
 import { KeyRound, ShieldAlert, CheckCircle2, AlertTriangle, Lock } from 'lucide-react';
 
 export function FirstLoginPinModal() {
-  const { user, tenant, isLocalSandbox, changeMyPin } = useAuth();
+  const { user, tenant, isLocalSandbox, needsServerReauth, changeMyPin, firstTimePinReset } = useAuth();
+  const [currentPin, setCurrentPin] = useState('');
+  const [requireCurrentPin, setRequireCurrentPin] = useState(false);
   const [newPin, setNewPin] = useState('');
   const [confirmPin, setConfirmPin] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -13,10 +15,16 @@ export function FirstLoginPinModal() {
     return null;
   }
 
+  const showCurrentPinField = requireCurrentPin || needsServerReauth;
+
   const handleSaveSecretPin = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
 
+    if (showCurrentPinField && !/^\d{4}$/.test(currentPin)) {
+      setErrorMsg('Please enter your current 4-digit admin-issued PIN.');
+      return;
+    }
     if (!/^\d{4}$/.test(newPin)) {
       setErrorMsg('Please enter a valid 4-digit numeric PIN.');
       return;
@@ -28,8 +36,19 @@ export function FirstLoginPinModal() {
 
     setSubmitting(true);
     try {
-      const res = await changeMyPin({ action: 'change', newPin });
+      const res = showCurrentPinField
+        ? await firstTimePinReset({
+            tenantId: tenant.id,
+            username: user.username,
+            currentPin,
+            newPin
+          })
+        : await changeMyPin({ action: 'change', currentPin: currentPin || undefined, newPin });
+
       if (!res.ok) {
+        if ('needsReauth' in res && res.needsReauth) {
+          setRequireCurrentPin(true);
+        }
         setErrorMsg(res.error || 'Could not update your PIN.');
       }
     } finally {
@@ -43,6 +62,9 @@ export function FirstLoginPinModal() {
     try {
       const res = await changeMyPin({ action: 'keep' });
       if (!res.ok) {
+        if (res.needsReauth) {
+          setRequireCurrentPin(true);
+        }
         setErrorMsg(res.error || 'Could not confirm keeping the current PIN.');
       }
     } finally {
@@ -67,21 +89,41 @@ export function FirstLoginPinModal() {
               Set Your Personal Secret PIN
             </h3>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              First sign-in security check for <span className="text-gold-400 font-semibold">@{user.username}</span>
+              First sign-in security check · <span className="text-gold-400 font-semibold">@{user.username}</span>
             </p>
           </div>
         </div>
 
         <form onSubmit={handleSaveSecretPin} className="p-6 space-y-4">
           <p className="text-xs text-slate-300 leading-relaxed">
-            Your account was provisioned with an admin-provided PIN. Create your own private 4-digit PIN that only you
-            know, or choose to keep the admin-provided PIN.
+            Your account was provisioned with an initial PIN. Create your own private 4-digit PIN that is saved directly to the church server, or confirm keeping the initial PIN.
           </p>
 
           {errorMsg && (
             <div className="bg-rose-950/50 border border-rose-500/30 text-rose-300 px-3.5 py-2.5 rounded-xl text-xs font-semibold flex items-start gap-2">
               <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
               <span>{errorMsg}</span>
+            </div>
+          )}
+
+          {showCurrentPinField && (
+            <div>
+              <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
+                Current / Initial 4-Digit PIN *
+              </label>
+              <div className="relative">
+                <Lock className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  required
+                  type="password"
+                  inputMode="numeric"
+                  maxLength={4}
+                  value={currentPin}
+                  onChange={(e) => setCurrentPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                  placeholder="••••"
+                  className="w-full bg-midnight-950 border border-midnight-700 rounded-lg pl-8 pr-3 py-2.5 text-sm text-center font-black tracking-[0.4em] text-slate-200 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                />
+              </div>
             </div>
           )}
 
@@ -131,25 +173,27 @@ export function FirstLoginPinModal() {
             className="w-full bg-gradient-to-r from-gold-500 to-gold-600 hover:from-gold-400 hover:to-gold-500 disabled:opacity-50 text-midnight-950 font-black py-2.5 rounded-xl text-xs uppercase tracking-wider transition shadow-lg flex items-center justify-center gap-2 cursor-pointer"
           >
             <CheckCircle2 className="w-4 h-4" />
-            <span>{submitting ? 'Updating PIN...' : 'Change to My Secret PIN'}</span>
+            <span>{submitting ? 'Saving PIN to Server...' : 'Change to My Secret PIN'}</span>
           </button>
 
-          <div className="pt-3 border-t border-midnight-800 space-y-2.5">
-            <button
-              type="button"
-              disabled={submitting}
-              onClick={handleKeepAdminPin}
-              className="w-full py-2 px-3 rounded-xl bg-midnight-950 hover:bg-midnight-800 border border-midnight-700 text-slate-300 hover:text-amber-300 text-xs font-semibold transition cursor-pointer disabled:opacity-50"
-            >
-              Keep Admin-Provided PIN (Less Safe)
-            </button>
-            <p className="text-[10px] text-amber-400/80 flex items-start gap-1.5 leading-snug">
-              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-              <span>
-                If kept, your login PIN defaults to the admin-provided PIN. You can still update it anytime in Settings.
-              </span>
-            </p>
-          </div>
+          {!showCurrentPinField && (
+            <div className="pt-3 border-t border-midnight-800 space-y-2.5">
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={handleKeepAdminPin}
+                className="w-full py-2 px-3 rounded-xl bg-midnight-950 hover:bg-midnight-800 border border-midnight-700 text-slate-300 hover:text-amber-300 text-xs font-semibold transition cursor-pointer disabled:opacity-50"
+              >
+                Keep Admin-Provided PIN (Less Safe)
+              </button>
+              <p className="text-[10px] text-amber-400/80 flex items-start gap-1.5 leading-snug">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span>
+                  If kept, your login PIN defaults to the admin-provided PIN. You can still update it anytime in Settings.
+                </span>
+              </p>
+            </div>
+          )}
         </form>
       </div>
     </div>

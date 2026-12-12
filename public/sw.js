@@ -1,5 +1,5 @@
 // 100% Offline Standalone PWA Service Worker for Church Master Pro
-const CACHE_NAME = "church-master-v2026.7";
+const CACHE_NAME = "church-master-v2026.8";
 const CORE_SHELL_ASSETS = [
   "/",
   "/index.html",

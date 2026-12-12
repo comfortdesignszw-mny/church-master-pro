@@ -376,11 +376,22 @@ const SCHEMA_STATEMENTS = [
     position TEXT DEFAULT '',
     is_active INTEGER NOT NULL DEFAULT 1,
     must_change_pin INTEGER NOT NULL DEFAULT 0,
+    pin_updated_at TEXT DEFAULT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(tenant_id, username)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_users_tenant ON users(tenant_id)`,
+  `CREATE TABLE IF NOT EXISTS pin_resets (
+    id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    reset_type TEXT NOT NULL CHECK(reset_type IN ('first_login_reset', 'first_login_kept', 'user_self_change', 'admin_reset')),
+    initiated_by_user_id TEXT DEFAULT NULL,
+    status TEXT NOT NULL DEFAULT 'completed' CHECK(status IN ('pending', 'completed')),
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_pin_resets_tenant_user ON pin_resets(tenant_id, user_id, created_at)`,
   `CREATE TABLE IF NOT EXISTS members (
     sync_id TEXT NOT NULL,
     tenant_id TEXT NOT NULL,
@@ -585,6 +596,7 @@ const SCHEMA_MIGRATIONS = [
   `ALTER TABLE users ADD COLUMN email TEXT DEFAULT ''`,
   `ALTER TABLE users ADD COLUMN position TEXT DEFAULT ''`,
   `ALTER TABLE users ADD COLUMN must_change_pin INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE users ADD COLUMN pin_updated_at TEXT DEFAULT NULL`,
   `ALTER TABLE bible_versions ADD COLUMN chunk_count INTEGER NOT NULL DEFAULT 0`
 ];
 
@@ -602,7 +614,7 @@ export async function ensureSchema(db: D1DatabaseLike): Promise<void> {
     }
   }
 
-  // Ensure existing users table CHECK constraint allows 'finance_secretary'
+  // Ensure existing users table CHECK constraint allows 'finance_secretary' and carries pin_updated_at
   try {
     const tableInfo = await db
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'")
@@ -625,6 +637,7 @@ export async function ensureSchema(db: D1DatabaseLike): Promise<void> {
             position TEXT DEFAULT '',
             is_active INTEGER NOT NULL DEFAULT 1,
             must_change_pin INTEGER NOT NULL DEFAULT 0,
+            pin_updated_at TEXT DEFAULT NULL,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
             UNIQUE(tenant_id, username)
@@ -635,12 +648,12 @@ export async function ensureSchema(db: D1DatabaseLike): Promise<void> {
         .prepare(
           `INSERT OR IGNORE INTO users_migrated (
             id, tenant_id, full_name, username, pin_hash, role,
-            profile_image, phone, email, position, is_active, must_change_pin, created_at, updated_at
+            profile_image, phone, email, position, is_active, must_change_pin, pin_updated_at, created_at, updated_at
           )
           SELECT
             id, tenant_id, full_name, username, pin_hash, role,
             COALESCE(profile_image, ''), COALESCE(phone, ''), COALESCE(email, ''), COALESCE(position, ''),
-            is_active, COALESCE(must_change_pin, 0), created_at, updated_at
+            is_active, COALESCE(must_change_pin, 0), pin_updated_at, created_at, updated_at
           FROM users`
         )
         .run();
@@ -683,7 +696,7 @@ async function authenticateRequest(
   if (!claims) return null;
 
   const dbUser = await ctx.db
-    .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, created_at FROM users WHERE id = ? AND tenant_id = ?')
+    .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_updated_at, created_at FROM users WHERE id = ? AND tenant_id = ?')
     .bind(claims.userId, claims.tenantId)
     .first<Record<string, unknown>>();
 
@@ -903,8 +916,46 @@ function formatPublicUser(row: Record<string, unknown>) {
     position: String(row.position || ''),
     isActive: Number(row.is_active) === 1,
     mustChangePin: Number(row.must_change_pin) === 1,
+    pinUpdatedAt: row.pin_updated_at ? String(row.pin_updated_at) : null,
     createdAt: String(row.created_at || '')
   };
+}
+
+async function recordPinResetAudit(
+  db: D1DatabaseLike,
+  params: {
+    tenantId: string;
+    userId: string;
+    resetType: 'first_login_reset' | 'first_login_kept' | 'user_self_change' | 'admin_reset';
+    initiatedByUserId?: string | null;
+    status?: 'pending' | 'completed';
+    createdAt?: string;
+  }
+): Promise<{ id: string; resetType: string; status: string; createdAt: string } | null> {
+  const id = crypto.randomUUID();
+  const createdAt = params.createdAt || new Date().toISOString();
+  const status = params.status || 'completed';
+  try {
+    await db
+      .prepare(
+        `INSERT INTO pin_resets (id, tenant_id, user_id, reset_type, initiated_by_user_id, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        id,
+        params.tenantId,
+        params.userId,
+        params.resetType,
+        params.initiatedByUserId || null,
+        status,
+        createdAt
+      )
+      .run();
+    return { id, resetType: params.resetType, status, createdAt };
+  } catch (err) {
+    console.warn('[recordPinResetAudit warning]', err);
+    return null;
+  }
 }
 
 function formatTenant(row: Record<string, unknown>) {
@@ -1025,10 +1076,10 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
 
       await ctx.db
         .prepare(
-          `INSERT INTO users (id, tenant_id, full_name, username, pin_hash, role, is_active, must_change_pin, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'admin', 1, 0, ?, ?)`
+          `INSERT INTO users (id, tenant_id, full_name, username, pin_hash, role, is_active, must_change_pin, pin_updated_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'admin', 1, 0, ?, ?, ?)`
         )
-        .bind(adminId, tenantId, fullName, username, pinHash, now, now)
+        .bind(adminId, tenantId, fullName, username, pinHash, now, now, now)
         .run();
 
       const claims: AuthSessionClaims = {
@@ -1056,6 +1107,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
           position: 'Church Admin',
           isActive: true,
           mustChangePin: false,
+          pinUpdatedAt: now,
           createdAt: now
         },
         tenant: {
@@ -1096,7 +1148,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         .prepare(
           `SELECT
              u.id, u.tenant_id, u.full_name, u.username, u.pin_hash, u.role, u.profile_image,
-             u.phone, u.email, u.position, u.is_active, u.must_change_pin, u.created_at,
+             u.phone, u.email, u.position, u.is_active, u.must_change_pin, u.pin_updated_at, u.created_at,
              t.id AS t_id, t.name AS t_name, t.branch AS t_branch, t.district AS t_district,
              t.province AS t_province, t.phone AS t_phone, t.address AS t_address,
              t.email AS t_email, t.venue AS t_venue, t.logo AS t_logo,
@@ -1168,6 +1220,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         position: matched.position,
         is_active: matched.is_active,
         must_change_pin: matched.must_change_pin,
+        pin_updated_at: matched.pin_updated_at,
         created_at: matched.created_at
       };
       const dbTenant: Record<string, unknown> = {
@@ -1286,16 +1339,45 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
 
       if (action === 'keep') {
         await ctx.db
-          .prepare('UPDATE users SET must_change_pin = 0, updated_at = ? WHERE id = ? AND tenant_id = ?')
-          .bind(now, auth.claims.userId, auth.claims.tenantId)
+          .prepare('UPDATE users SET must_change_pin = 0, pin_updated_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+          .bind(now, now, auth.claims.userId, auth.claims.tenantId)
           .run();
 
+        await ctx.db
+          .prepare(`UPDATE pin_resets SET status = 'completed' WHERE tenant_id = ? AND user_id = ? AND status = 'pending'`)
+          .bind(auth.claims.tenantId, auth.claims.userId)
+          .run();
+
+        const pinReset = await recordPinResetAudit(ctx.db, {
+          tenantId: auth.claims.tenantId,
+          userId: auth.claims.userId,
+          resetType: 'first_login_kept',
+          initiatedByUserId: auth.claims.userId,
+          status: 'completed',
+          createdAt: now
+        });
+
         const updated = await ctx.db
-          .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, created_at FROM users WHERE id = ? AND tenant_id = ?')
+          .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_updated_at, created_at FROM users WHERE id = ? AND tenant_id = ?')
           .bind(auth.claims.userId, auth.claims.tenantId)
           .first<Record<string, unknown>>();
 
-        return jsonResponse({ ok: true, user: formatPublicUser(updated!) });
+        const claims: AuthSessionClaims = {
+          userId: String(updated!.id),
+          tenantId: auth.claims.tenantId,
+          username: String(updated!.username),
+          fullName: String(updated!.full_name),
+          role: String(updated!.role) as UserRole,
+          exp: Date.now() + SESSION_TTL_MS
+        };
+        const secret = await resolveSigningSecret(ctx.db, ctx.sessionSecret);
+        const freshToken = await signSessionToken(claims, secret);
+
+        return jsonResponse(
+          { ok: true, token: freshToken, user: formatPublicUser(updated!), pinReset },
+          200,
+          { 'Set-Cookie': buildSessionCookieHeader(request, freshToken, SESSION_TTL_SECONDS) }
+        );
       }
 
       const newPin = validatePin(String(body.newPin || ''));
@@ -1317,16 +1399,189 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
 
       const newHash = await hashPin(newPin);
       await ctx.db
-        .prepare('UPDATE users SET pin_hash = ?, must_change_pin = 0, updated_at = ? WHERE id = ? AND tenant_id = ?')
-        .bind(newHash, now, auth.claims.userId, auth.claims.tenantId)
+        .prepare('UPDATE users SET pin_hash = ?, must_change_pin = 0, pin_updated_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+        .bind(newHash, now, now, auth.claims.userId, auth.claims.tenantId)
         .run();
 
+      await ctx.db
+        .prepare(`UPDATE pin_resets SET status = 'completed' WHERE tenant_id = ? AND user_id = ? AND status = 'pending'`)
+        .bind(auth.claims.tenantId, auth.claims.userId)
+        .run();
+
+      const pinReset = await recordPinResetAudit(ctx.db, {
+        tenantId: auth.claims.tenantId,
+        userId: auth.claims.userId,
+        resetType: isFirstLoginPending ? 'first_login_reset' : 'user_self_change',
+        initiatedByUserId: auth.claims.userId,
+        status: 'completed',
+        createdAt: now
+      });
+
       const updated = await ctx.db
-        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, created_at FROM users WHERE id = ? AND tenant_id = ?')
+        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_updated_at, created_at FROM users WHERE id = ? AND tenant_id = ?')
         .bind(auth.claims.userId, auth.claims.tenantId)
         .first<Record<string, unknown>>();
 
-      return jsonResponse({ ok: true, user: formatPublicUser(updated!) });
+      const claims: AuthSessionClaims = {
+        userId: String(updated!.id),
+        tenantId: auth.claims.tenantId,
+        username: String(updated!.username),
+        fullName: String(updated!.full_name),
+        role: String(updated!.role) as UserRole,
+        exp: Date.now() + SESSION_TTL_MS
+      };
+      const secret = await resolveSigningSecret(ctx.db, ctx.sessionSecret);
+      const freshToken = await signSessionToken(claims, secret);
+
+      return jsonResponse(
+        { ok: true, token: freshToken, user: formatPublicUser(updated!), pinReset },
+        200,
+        { 'Set-Cookie': buildSessionCookieHeader(request, freshToken, SESSION_TTL_SECONDS) }
+      );
+    }
+
+    // 5d. Credential-Verified First-Time User / Self-Service PIN Reset (works during sign-in or session recovery)
+    if (path === '/api/auth/first-time-pin-reset' && method === 'POST') {
+      const body = await readJsonBody(request);
+      if (!body) return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
+
+      const explicitTenantIdRaw = String(body.tenantId || '').trim();
+      const workspaceQueryRaw = String(body.churchName || body.workspace || explicitTenantIdRaw || '').trim();
+      const username = validateUsername(String(body.username || ''));
+      const currentPin = validatePin(String(body.currentPin || ''));
+      const newPin = validatePin(String(body.newPin || ''));
+
+      if (!username || !currentPin) {
+        return jsonResponse({ error: 'Valid username and current 4-digit PIN are required.' }, 400);
+      }
+      if (!newPin) {
+        return jsonResponse({ error: 'New PIN must be exactly 4 numeric digits.' }, 400);
+      }
+
+      const candidateRes = await ctx.db
+        .prepare(
+          `SELECT
+             u.id, u.tenant_id, u.full_name, u.username, u.pin_hash, u.role, u.profile_image,
+             u.phone, u.email, u.position, u.is_active, u.must_change_pin, u.pin_updated_at, u.created_at,
+             t.id AS t_id, t.name AS t_name, t.branch AS t_branch, t.district AS t_district,
+             t.province AS t_province, t.phone AS t_phone, t.address AS t_address,
+             t.email AS t_email, t.venue AS t_venue, t.logo AS t_logo,
+             t.created_at AS t_created_at, t.updated_at AS t_updated_at
+           FROM users u
+           JOIN tenants t ON t.id = u.tenant_id
+           WHERE LOWER(u.username) = ? AND u.is_active = 1
+           LIMIT 25`
+        )
+        .bind(username)
+        .all<Record<string, unknown>>();
+
+      let candidates = candidateRes.results || [];
+      if (workspaceQueryRaw) {
+        const normalizedIdQuery = normalizeTenantIdInput(workspaceQueryRaw);
+        const lowerNameQuery = workspaceQueryRaw.replace(/\s+/g, ' ').trim().toLowerCase();
+        const exactMatches = candidates.filter((row) => {
+          const tId = String(row.t_id || '').toUpperCase();
+          const tName = String(row.t_name || '').replace(/\s+/g, ' ').trim().toLowerCase();
+          return (normalizedIdQuery && tId === normalizedIdQuery) || tName === lowerNameQuery;
+        });
+        candidates =
+          exactMatches.length > 0
+            ? exactMatches
+            : candidates.filter((row) =>
+                String(row.t_name || '').replace(/\s+/g, ' ').trim().toLowerCase().includes(lowerNameQuery)
+              );
+      }
+
+      const verifiedMatches: Record<string, unknown>[] = [];
+      for (const row of candidates) {
+        if (await verifyPinHash(currentPin, String(row.pin_hash || ''))) {
+          verifiedMatches.push(row);
+        }
+      }
+
+      if (verifiedMatches.length === 0) {
+        return jsonResponse({ error: 'Invalid username, church name, or current 4-digit PIN.' }, 401);
+      }
+
+      if (verifiedMatches.length > 1) {
+        return jsonResponse(
+          {
+            error: 'Multiple church workspaces matched this username and PIN. Enter your Church Name to reset the right account.',
+            requiresChurchName: true
+          },
+          409
+        );
+      }
+
+      const matched = verifiedMatches[0];
+      const userId = String(matched.id);
+      const tenantId = String(matched.t_id);
+      const wasFirstLogin = Number(matched.must_change_pin) === 1;
+      const now = new Date().toISOString();
+      const newHash = await hashPin(newPin);
+
+      await ctx.db
+        .prepare('UPDATE users SET pin_hash = ?, must_change_pin = 0, pin_updated_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+        .bind(newHash, now, now, userId, tenantId)
+        .run();
+
+      await ctx.db
+        .prepare(`UPDATE pin_resets SET status = 'completed' WHERE tenant_id = ? AND user_id = ? AND status = 'pending'`)
+        .bind(tenantId, userId)
+        .run();
+
+      const pinReset = await recordPinResetAudit(ctx.db, {
+        tenantId,
+        userId,
+        resetType: wasFirstLogin ? 'first_login_reset' : 'user_self_change',
+        initiatedByUserId: userId,
+        status: 'completed',
+        createdAt: now
+      });
+
+      const updatedUserRow = await ctx.db
+        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_updated_at, created_at FROM users WHERE id = ? AND tenant_id = ?')
+        .bind(userId, tenantId)
+        .first<Record<string, unknown>>();
+
+      const dbTenant: Record<string, unknown> = {
+        id: matched.t_id,
+        name: matched.t_name,
+        branch: matched.t_branch,
+        district: matched.t_district,
+        province: matched.t_province,
+        phone: matched.t_phone,
+        address: matched.t_address,
+        email: matched.t_email,
+        venue: matched.t_venue,
+        logo: matched.t_logo,
+        created_at: matched.t_created_at,
+        updated_at: matched.t_updated_at
+      };
+
+      const role = String(updatedUserRow!.role) as UserRole;
+      const claims: AuthSessionClaims = {
+        userId,
+        tenantId,
+        username: String(updatedUserRow!.username),
+        fullName: String(updatedUserRow!.full_name),
+        role,
+        exp: Date.now() + SESSION_TTL_MS
+      };
+      const secret = await resolveSigningSecret(ctx.db, ctx.sessionSecret);
+      const freshToken = await signSessionToken(claims, secret);
+
+      return jsonResponse(
+        {
+          ok: true,
+          token: freshToken,
+          user: formatPublicUser(updatedUserRow!),
+          tenant: formatTenant(dbTenant),
+          pinReset
+        },
+        200,
+        { 'Set-Cookie': buildSessionCookieHeader(request, freshToken, SESSION_TTL_SECONDS) }
+      );
     }
 
     // 6. List Users in Tenant (Workspace Directory for Authenticated Users)
@@ -1335,7 +1590,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
 
       const res = await ctx.db
-        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, created_at FROM users WHERE tenant_id = ? ORDER BY created_at ASC')
+        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_updated_at, created_at FROM users WHERE tenant_id = ? ORDER BY created_at ASC')
         .bind(auth.claims.tenantId)
         .all<Record<string, unknown>>();
 
@@ -1390,11 +1645,20 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
 
       await ctx.db
         .prepare(
-          `INSERT INTO users (id, tenant_id, full_name, username, pin_hash, role, is_active, must_change_pin, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?, ?)`
+          `INSERT INTO users (id, tenant_id, full_name, username, pin_hash, role, is_active, must_change_pin, pin_updated_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 1, 1, NULL, ?, ?)`
         )
         .bind(id, auth.claims.tenantId, fullName, username, pinHash, role, now, now)
         .run();
+
+      await recordPinResetAudit(ctx.db, {
+        tenantId: auth.claims.tenantId,
+        userId: id,
+        resetType: 'admin_reset',
+        initiatedByUserId: auth.claims.userId,
+        status: 'pending',
+        createdAt: now
+      });
 
       return jsonResponse({
         user: {
@@ -1409,6 +1673,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
           position: '',
           isActive: true,
           mustChangePin: true,
+          pinUpdatedAt: null,
           createdAt: now
         }
       }, 201);
@@ -1486,9 +1751,17 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         const newHash = await hashPin(nextPin);
         const resetMustChange = targetId === auth.claims.userId ? 0 : 1;
         await ctx.db
-          .prepare('UPDATE users SET full_name = ?, role = ?, is_active = ?, pin_hash = ?, must_change_pin = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
-          .bind(nextFullName, nextRole, nextActive, newHash, resetMustChange, now, targetId, auth.claims.tenantId)
+          .prepare('UPDATE users SET full_name = ?, role = ?, is_active = ?, pin_hash = ?, must_change_pin = ?, pin_updated_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+          .bind(nextFullName, nextRole, nextActive, newHash, resetMustChange, now, now, targetId, auth.claims.tenantId)
           .run();
+        await recordPinResetAudit(ctx.db, {
+          tenantId: auth.claims.tenantId,
+          userId: targetId,
+          resetType: resetMustChange === 1 ? 'admin_reset' : 'user_self_change',
+          initiatedByUserId: auth.claims.userId,
+          status: resetMustChange === 1 ? 'pending' : 'completed',
+          createdAt: now
+        });
       } else {
         await ctx.db
           .prepare('UPDATE users SET full_name = ?, role = ?, is_active = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
@@ -1497,7 +1770,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       }
 
       const updated = await ctx.db
-        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, created_at FROM users WHERE id = ? AND tenant_id = ?')
+        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_updated_at, created_at FROM users WHERE id = ? AND tenant_id = ?')
         .bind(targetId, auth.claims.tenantId)
         .first<Record<string, unknown>>();
 
@@ -2298,7 +2571,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
 
       // Reload latest dbUser after any sync push updates
       const freshDbUser = await ctx.db
-        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, created_at FROM users WHERE id = ? AND tenant_id = ?')
+        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_updated_at, created_at FROM users WHERE id = ? AND tenant_id = ?')
         .bind(auth.claims.userId, tenantId)
         .first<Record<string, unknown>>();
 

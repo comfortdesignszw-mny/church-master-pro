@@ -1,11 +1,12 @@
 import React, { useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db } from "@/db";
-import { Users, Wallet, Calendar as CalendarIcon, TrendingUp, Plus, UserPlus, FileText, Sparkles, BookOpen, CalendarPlus, ChevronLeft, ChevronRight } from "lucide-react";
+import { Users, Wallet, Calendar as CalendarIcon, TrendingUp, Plus, UserPlus, FileText, Sparkles, BookOpen, CalendarPlus, ChevronLeft, ChevronRight, Share2 } from "lucide-react";
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { Link } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
 import { useDailyBibleVerse } from "@/lib/verseOfTheDay";
+import { VerseShareModal } from "@/components/VerseShareModal";
 
 export function Dashboard() {
   const { permissions, tenant, isLocalSandbox, syncState } = useAuth();
@@ -24,6 +25,8 @@ export function Dashboard() {
 
   const [activeEventSlide, setActiveEventSlide] = React.useState(0);
   const dailyVerse = useDailyBibleVerse(tenant?.id);
+  const [verseShareOpen, setVerseShareOpen] = useState(false);
+  const [verseShareToast, setVerseShareToast] = useState<string | null>(null);
 
   const totalIncome = transactions.filter(t => t.type === 'income').reduce((sum, t) => sum + t.amount, 0);
   const totalExpense = transactions.filter(t => t.type === 'expense').reduce((sum, t) => sum + t.amount, 0);
@@ -263,25 +266,50 @@ export function Dashboard() {
                 <Sparkles className="w-4 h-4 text-gold-400" />
                 <h3 className="text-xs font-bold uppercase tracking-wider text-gold-400">Verse of the Day</h3>
               </div>
-              <span className="text-[10px] px-2 py-0.5 rounded bg-midnight-800/80 text-slate-300 border border-midnight-700 font-semibold">
+              <span className="text-[11px] text-slate-400 font-medium whitespace-nowrap shrink-0">
                 {dailyVerse.language} · {dailyVerse.version}
               </span>
             </div>
             <p className="text-slate-200 text-xs md:text-sm font-medium italic leading-relaxed text-left relative z-10">
               &ldquo;{dailyVerse.text}&rdquo;
             </p>
-            <div className="flex justify-between items-center mt-4 pt-3 border-t border-midnight-800 relative z-10">
+            {verseShareToast && (
+              <p className="mt-2 text-[11px] font-semibold text-emerald-400 relative z-10">
+                {verseShareToast}
+              </p>
+            )}
+            <div className="flex flex-wrap justify-between items-center gap-2 mt-4 pt-3 border-t border-midnight-800 relative z-10">
               <span className="text-[11px] font-semibold text-slate-400 font-mono uppercase tracking-wider">
                 {dailyVerse.reference}
               </span>
-              <Link 
-                to={`/bible-study?book=${encodeURIComponent(dailyVerse.book)}&chapter=${dailyVerse.chapter}`}
-                className="inline-flex items-center gap-1 bg-midnight-950 hover:bg-gold-500 hover:text-midnight-950 border border-midnight-700 text-slate-200 text-[11px] font-bold px-3 py-1.5 rounded-lg transition cursor-pointer"
-              >
-                Study Verse
-              </Link>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setVerseShareOpen(true)}
+                  className="inline-flex items-center gap-1.5 bg-midnight-950 hover:bg-midnight-800 border border-midnight-700 text-gold-400 hover:text-gold-300 text-[11px] font-bold px-3 py-1.5 rounded-lg transition cursor-pointer whitespace-nowrap"
+                >
+                  <Share2 className="w-3 h-3" />
+                  Share
+                </button>
+                <Link 
+                  to={`/bible-study?book=${encodeURIComponent(dailyVerse.book)}&chapter=${dailyVerse.chapter}&verse=${dailyVerse.verse}&version=${encodeURIComponent(dailyVerse.version)}`}
+                  className="inline-flex items-center gap-1 bg-midnight-950 hover:bg-gold-500 hover:text-midnight-950 border border-midnight-700 text-slate-200 text-[11px] font-bold px-3 py-1.5 rounded-lg transition cursor-pointer whitespace-nowrap"
+                >
+                  Study Verse
+                </Link>
+              </div>
             </div>
           </div>
+
+          <VerseShareModal
+            verse={dailyVerse}
+            isOpen={verseShareOpen}
+            onClose={() => setVerseShareOpen(false)}
+            onSharedToNotices={(msg) => {
+              setVerseShareToast(msg);
+              setTimeout(() => setVerseShareToast(null), 4000);
+            }}
+          />
 
           <div className="flex-1 bg-midnight-900 border border-midnight-800 hover:border-midnight-700 rounded-xl p-4 md:p-6 transition-colors">
              <div className="flex items-center justify-between mb-4">

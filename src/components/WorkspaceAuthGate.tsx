@@ -22,10 +22,12 @@ export function WorkspaceAuthGate() {
     knownWorkspaces,
     createWorkspace,
     loginToWorkspace,
+    firstTimePinReset,
     enterLocalSandbox
   } = useAuth();
 
   const [mode, setMode] = useState<'login' | 'create'>('login');
+  const [showFirstTimeReset, setShowFirstTimeReset] = useState(false);
   const [isOnline, setIsOnline] = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
   const [hasLegacyData, setHasLegacyData] = useState(false);
 
@@ -36,6 +38,8 @@ export function WorkspaceAuthGate() {
   const [selectedKnownTenantId, setSelectedKnownTenantId] = useState(() => lastKnown?.tenantId || '');
   const [loginUsername, setLoginUsername] = useState(() => lastKnown?.lastUsername || '');
   const [loginPin, setLoginPin] = useState('');
+  const [newResetPin, setNewResetPin] = useState('');
+  const [confirmResetPin, setConfirmResetPin] = useState('');
   const [needsChurchDisambiguation, setNeedsChurchDisambiguation] = useState(false);
 
   // Create workspace form state
@@ -70,19 +74,43 @@ export function WorkspaceAuthGate() {
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
+
+    if (showFirstTimeReset) {
+      if (!/^\d{4}$/.test(newResetPin)) {
+        setErrorMsg('New personal PIN must be exactly 4 numeric digits.');
+        return;
+      }
+      if (newResetPin !== confirmResetPin) {
+        setErrorMsg('New PIN confirmation does not match.');
+        return;
+      }
+    }
+
     setSubmitting(true);
     try {
-      const res = await loginToWorkspace({
-        tenantId: selectedKnownTenantId || undefined,
-        churchName: loginChurchName.trim() || undefined,
-        username: loginUsername,
-        pin: loginPin
-      });
+      const res = showFirstTimeReset
+        ? await firstTimePinReset({
+            tenantId: selectedKnownTenantId || undefined,
+            churchName: loginChurchName.trim() || undefined,
+            username: loginUsername,
+            currentPin: loginPin,
+            newPin: newResetPin
+          })
+        : await loginToWorkspace({
+            tenantId: selectedKnownTenantId || undefined,
+            churchName: loginChurchName.trim() || undefined,
+            username: loginUsername,
+            pin: loginPin
+          });
+
       if (!res.ok) {
         setNeedsChurchDisambiguation(Boolean(res.requiresChurchName));
-        setErrorMsg(res.error || 'Sign-in failed.');
+        setErrorMsg(res.error || (showFirstTimeReset ? 'PIN reset failed.' : 'Sign-in failed.'));
       } else {
         setNeedsChurchDisambiguation(false);
+        setShowFirstTimeReset(false);
+        setNewResetPin('');
+        setConfirmResetPin('');
       }
     } finally {
       setSubmitting(false);
@@ -317,7 +345,7 @@ export function WorkspaceAuthGate() {
                 </div>
                 <div>
                   <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                    4-Digit PIN *
+                    {showFirstTimeReset ? 'Initial / Current 4-Digit PIN *' : '4-Digit PIN *'}
                   </label>
                   <div className="relative">
                     <KeyRound className="w-4 h-4 text-gold-500 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -336,12 +364,74 @@ export function WorkspaceAuthGate() {
                 </div>
               </div>
 
+              {showFirstTimeReset && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1 border-t border-midnight-800/70">
+                  <div>
+                    <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
+                      New Secret 4-Digit PIN *
+                    </label>
+                    <input
+                      required
+                      type="password"
+                      inputMode="numeric"
+                      pattern="[0-9]{4}"
+                      maxLength={4}
+                      value={newResetPin}
+                      onChange={(e) => setNewResetPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                      placeholder="••••"
+                      className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2.5 text-sm text-center font-black tracking-[0.4em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
+                      Confirm New PIN *
+                    </label>
+                    <input
+                      required
+                      type="password"
+                      inputMode="numeric"
+                      pattern="[0-9]{4}"
+                      maxLength={4}
+                      value={confirmResetPin}
+                      onChange={(e) => setConfirmResetPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                      placeholder="••••"
+                      className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2.5 text-sm text-center font-black tracking-[0.4em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowFirstTimeReset((prev) => !prev);
+                    setErrorMsg('');
+                    setNewResetPin('');
+                    setConfirmResetPin('');
+                  }}
+                  className="text-gold-400 hover:text-gold-300 font-semibold hover:underline cursor-pointer"
+                >
+                  {showFirstTimeReset
+                    ? 'Back to standard sign-in'
+                    : 'First-time user? Set or reset your PIN'}
+                </button>
+              </div>
+
               <button
                 type="submit"
-                disabled={submitting}
+                disabled={submitting || (showFirstTimeReset && !isOnline)}
                 className="w-full bg-gradient-to-r from-gold-500 to-gold-600 hover:from-gold-400 hover:to-gold-500 disabled:opacity-50 text-midnight-950 font-black py-3 rounded-xl text-xs uppercase tracking-wider transition shadow-lg flex items-center justify-center gap-2 cursor-pointer"
               >
-                <span>{submitting ? 'Authenticating & Syncing...' : 'Access Church Workspace'}</span>
+                <span>
+                  {submitting
+                    ? showFirstTimeReset
+                      ? 'Saving New PIN & Signing In...'
+                      : 'Authenticating & Syncing...'
+                    : showFirstTimeReset
+                    ? 'Update PIN & Access Workspace'
+                    : 'Access Church Workspace'}
+                </span>
                 <ArrowRight className="w-4 h-4" />
               </button>
             </form>

@@ -71,38 +71,47 @@ function createCloudflareD1HttpAdapter(accountId: string, apiToken: string, data
 
   const executeQuery = async <T = Record<string, unknown>>(sql: string, params: unknown[]) => {
     let lastError: Error | null = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${apiToken}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({ sql, params })
-      });
-      const rawText = await res.text();
-      let json: {
-        success?: boolean;
-        errors?: Array<{ message: string }>;
-        result?: Array<{ results: T[]; success: boolean; meta?: Record<string, unknown> }>;
-      } | null = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
       try {
-        json = JSON.parse(rawText);
-      } catch {
-        json = null;
-      }
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiToken}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({ sql, params })
+        });
+        const rawText = await res.text();
+        let json: {
+          success?: boolean;
+          errors?: Array<{ message: string }>;
+          result?: Array<{ results: T[]; success: boolean; meta?: Record<string, unknown> }>;
+        } | null = null;
+        try {
+          json = JSON.parse(rawText);
+        } catch {
+          json = null;
+        }
 
-      if (res.ok && json?.success) {
-        return json.result?.[0] || { results: [], success: true, meta: {} };
-      }
+        if (res.ok && json?.success) {
+          return json.result?.[0] || { results: [], success: true, meta: {} };
+        }
 
-      const errMsg = json?.errors?.map(e => e.message).join('; ') || `D1 HTTP error ${res.status}`;
-      lastError = new Error(errMsg);
-      if (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) {
-        await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
-        continue;
+        const errMsg = json?.errors?.map(e => e.message).join('; ') || `D1 HTTP error ${res.status}`;
+        lastError = new Error(errMsg);
+        if (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) {
+          await new Promise((r) => setTimeout(r, 450 * (attempt + 1)));
+          continue;
+        }
+        throw lastError;
+      } catch (err: unknown) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+        if (attempt < 3) {
+          await new Promise((r) => setTimeout(r, 450 * (attempt + 1)));
+          continue;
+        }
+        throw lastError;
       }
-      throw lastError;
     }
     throw lastError || new Error('Cloudflare D1 request failed');
   };

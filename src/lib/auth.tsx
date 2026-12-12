@@ -37,6 +37,7 @@ export interface WorkspaceUser {
   position?: string;
   isActive: boolean;
   mustChangePin?: boolean;
+  pinUpdatedAt?: string | null;
   createdAt: string;
   updatedAt?: string;
 }
@@ -565,7 +566,14 @@ interface AuthContextValue {
     action: 'change' | 'keep';
     currentPin?: string;
     newPin?: string;
-  }) => Promise<{ ok: boolean; error?: string }>;
+  }) => Promise<{ ok: boolean; error?: string; needsReauth?: boolean }>;
+  firstTimePinReset: (params: {
+    tenantId?: string;
+    churchName?: string;
+    username: string;
+    currentPin: string;
+    newPin: string;
+  }) => Promise<{ ok: boolean; error?: string; requiresChurchName?: boolean }>;
   updateActiveUserProfile: (partial: Partial<WorkspaceUser>) => void;
   updateActiveTenantProfile: (partial: Partial<WorkspaceTenant>) => void;
   syncNow: (options?: { forceFull?: boolean }) => Promise<void>;
@@ -1297,7 +1305,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     if (navigator.onLine) {
       try {
-        const res = await fetch('/api/auth/verify-pin', {
+        const res = await fetchWithRetry('/api/auth/verify-pin', {
           method: 'POST',
           credentials: 'include',
           headers: {
@@ -1306,7 +1314,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             ...(inMemoryBearerToken ? { Authorization: `Bearer ${inMemoryBearerToken}` } : {})
           },
           body: JSON.stringify({ pin })
-        });
+        }, { maxAttempts: 3, baseDelayMs: 450 });
         if (res.ok) return true;
         if (res.status === 401) return false;
       } catch {
@@ -1320,6 +1328,99 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
     return false;
   }, []);
+
+  const firstTimePinReset: AuthContextValue['firstTimePinReset'] = useCallback(async ({
+    tenantId,
+    churchName,
+    username,
+    currentPin,
+    newPin
+  }) => {
+    const cleanTenantId = String(tenantId || '').trim().toUpperCase();
+    const cleanChurchQuery = String(churchName || '').trim();
+    const cleanUsername = username.trim().toLowerCase();
+    const cleanCurrentPin = currentPin.trim();
+    const cleanNewPin = newPin.trim();
+
+    if (!cleanUsername || !/^\d{4}$/.test(cleanCurrentPin)) {
+      return { ok: false, error: 'Please enter a valid username and your current 4-digit PIN.' };
+    }
+    if (!/^\d{4}$/.test(cleanNewPin)) {
+      return { ok: false, error: 'New PIN must be exactly 4 numeric digits.' };
+    }
+    if (!navigator.onLine) {
+      return { ok: false, error: 'Internet connection is required to persist your PIN reset to the server.' };
+    }
+
+    try {
+      const res = await fetchWithRetry('/api/auth/first-time-pin-reset', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest'
+        },
+        body: JSON.stringify({
+          tenantId: cleanTenantId || undefined,
+          churchName: cleanChurchQuery || undefined,
+          username: cleanUsername,
+          currentPin: cleanCurrentPin,
+          newPin: cleanNewPin
+        })
+      }, { maxAttempts: 4, baseDelayMs: 650 });
+
+      const { data } = await parseResponseJson(res);
+      if (!res.ok) {
+        return {
+          ok: false,
+          error:
+            data?.error ||
+            (res.status === 503
+              ? 'Server is temporarily busy updating your PIN. Please retry in a few seconds.'
+              : `Failed to update PIN (HTTP ${res.status}).`),
+          requiresChurchName: Boolean(data?.requiresChurchName)
+        };
+      }
+
+      if (!data?.token || !data?.tenant || !data?.user) {
+        return { ok: false, error: 'Unexpected server response while updating PIN.' };
+      }
+
+      inMemoryBearerToken = data.token;
+      setNeedsServerReauth(false);
+      const updatedTenant = data.tenant as WorkspaceTenant;
+      const updatedUser = data.user as WorkspaceUser;
+
+      const pinVerifier = await createOfflinePinVerifier(cleanNewPin);
+      await upsertOfflineAccountRecord(updatedTenant, updatedUser, pinVerifier);
+
+      switchActiveDatabase(updatedTenant.id);
+      await isolateIndexedDbPersonalProfile(updatedTenant.id, updatedUser);
+      setKnownWorkspaces(
+        saveKnownWorkspace({
+          tenantId: updatedTenant.id,
+          churchName: updatedTenant.name,
+          lastUsername: updatedUser.username,
+          lastUsedAt: new Date().toISOString()
+        })
+      );
+
+      setIsLocalSandbox(false);
+      setIsOfflineSession(false);
+      setIsSessionExpired(false);
+      setExpiredSessionMeta(null);
+      setTenant(updatedTenant);
+      setUser(updatedUser);
+      tenantRef.current = updatedTenant;
+      userRef.current = updatedUser;
+      saveStoredSession(updatedUser, updatedTenant);
+
+      await syncNow({ forceFull: true });
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Network error updating PIN.' };
+    }
+  }, [syncNow]);
 
   const changeMyPin: AuthContextValue['changeMyPin'] = useCallback(async ({ action, currentPin, newPin }) => {
     const activeUser = userRef.current;
@@ -1335,7 +1436,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     try {
-      const res = await fetch('/api/auth/change-pin', {
+      const res = await fetchWithRetry('/api/auth/change-pin', {
         method: 'POST',
         credentials: 'include',
         headers: {
@@ -1344,16 +1445,44 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           ...(inMemoryBearerToken ? { Authorization: `Bearer ${inMemoryBearerToken}` } : {})
         },
         body: JSON.stringify({ action, currentPin, newPin })
-      });
+      }, { maxAttempts: 4, baseDelayMs: 650 });
+
       const { data } = await parseResponseJson(res);
       if (!res.ok) {
+        // If session token/cookie expired, recover automatically if currentPin was provided
+        if (res.status === 401 && action === 'change' && currentPin && /^\d{4}$/.test(currentPin) && newPin) {
+          const recovered = await firstTimePinReset({
+            tenantId: activeTenant.id,
+            username: activeUser.username,
+            currentPin,
+            newPin
+          });
+          if (recovered.ok) return { ok: true };
+          return { ok: false, error: recovered.error || 'Could not verify current PIN.' };
+        }
         if (res.status === 401) {
           setNeedsServerReauth(true);
+          return {
+            ok: false,
+            needsReauth: true,
+            error: data?.error || 'Session verification expired. Enter your current 4-digit PIN below to complete your PIN reset.'
+          };
         }
-        return { ok: false, error: data?.error || `Failed to update PIN (HTTP ${res.status}).` };
+        return {
+          ok: false,
+          error:
+            data?.error ||
+            (res.status === 503
+              ? 'Server is temporarily busy updating your PIN. Please retry in a few seconds.'
+              : `Failed to update PIN (HTTP ${res.status}).`)
+        };
       }
 
-      const updatedUser = (data.user || { ...activeUser, mustChangePin: false }) as WorkspaceUser;
+      if (data?.token) {
+        inMemoryBearerToken = data.token;
+      }
+      setNeedsServerReauth(false);
+      const updatedUser = (data?.user || { ...activeUser, mustChangePin: false }) as WorkspaceUser;
 
       if (action === 'change' && newPin) {
         const pinVerifier = await createOfflinePinVerifier(newPin);
@@ -1369,7 +1498,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch (err: any) {
       return { ok: false, error: err?.message || 'Network error updating PIN.' };
     }
-  }, []);
+  }, [firstTimePinReset]);
 
   const updateActiveUserProfile = useCallback((partial: Partial<WorkspaceUser>) => {
     setUser(prev => {
@@ -1422,6 +1551,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         logout,
         verifyActivePin,
         changeMyPin,
+        firstTimePinReset,
         updateActiveUserProfile,
         updateActiveTenantProfile,
         syncNow
