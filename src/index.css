@@ -93,4 +93,50 @@
   .neon-glow-rose:hover {
     box-shadow: 0 0 25px rgba(244, 63, 94, 0.4);
   }
+
+  .animate-marquee-ltr {
+    display: flex;
+    width: max-content;
+    animation: cm-marquee-ltr 34s linear infinite;
+  }
+
+  .animate-marquee-rtl {
+    display: flex;
+    width: max-content;
+    animation: cm-marquee-rtl 28s linear infinite;
+  }
+
+  .marquee-group:hover .animate-marquee-ltr,
+  .marquee-group:hover .animate-marquee-rtl,
+  .marquee-group:focus-within .animate-marquee-ltr,
+  .marquee-group:focus-within .animate-marquee-rtl {
+    animation-play-state: paused;
+  }
 }
+
+@keyframes cm-marquee-ltr {
+  0% {
+    transform: translateX(-50%);
+  }
+  100% {
+    transform: translateX(0%);
+  }
+}
+
+@keyframes cm-marquee-rtl {
+  0% {
+    transform: translateX(0%);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-marquee-ltr,
+  .animate-marquee-rtl {
+    animation: none;
+    transform: translateX(0%);
+  }
+}
+

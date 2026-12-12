@@ -367,6 +367,10 @@ async function executeSingleSyncPass(
     const activePersonalIds = new Set<string>();
     for (const r of pulled.data.settings_personal || []) {
       const syncId = String(r.syncId);
+      const recordUserId = String(r.userId || '');
+      if (options.currentUserId && recordUserId && recordUserId !== options.currentUserId) {
+        continue;
+      }
       if (!r.deletedAt) activePersonalIds.add(syncId);
       if (hasPendingLocal('settings_personal', syncId)) continue;
       await upsertBySyncId(
@@ -374,7 +378,7 @@ async function executeSingleSyncPass(
         syncId,
         {
           syncId,
-          userId: String(r.userId || ''),
+          userId: recordUserId,
           name: String(r.name || ''),
           profileImage: String(r.profileImage || ''),
           phone: String(r.phone || ''),

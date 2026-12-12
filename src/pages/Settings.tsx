@@ -26,11 +26,8 @@ export function Settings() {
   const churchSettings = useLiveQuery(() => db.settings_church.toCollection().last(), [tenant?.id]);
   const personalSettings = useLiveQuery(
     async () => {
-      if (user?.id) {
-        const match = await db.settings_personal.where('userId').equals(user.id).last();
-        if (match) return match;
-      }
-      return db.settings_personal.toCollection().last();
+      if (!user?.id) return undefined;
+      return db.settings_personal.where('userId').equals(user.id).last();
     },
     [tenant?.id, user?.id]
   );

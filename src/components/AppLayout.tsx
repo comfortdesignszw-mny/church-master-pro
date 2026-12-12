@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import { Outlet, useNavigate } from "react-router-dom";
 import { Sidebar } from "./Sidebar";
 import { WorkspaceAuthGate } from "./WorkspaceAuthGate";
@@ -50,13 +50,11 @@ function AuthenticatedShell() {
   } = useAuth();
 
   const [showBibleStudyBanner, setShowBibleStudyBanner] = useState(false);
+  const [hideEventTicker, setHideEventTicker] = useState(false);
   const settingsPersonal = useLiveQuery(
     async () => {
-      if (user?.id) {
-        const match = await db.settings_personal.where('userId').equals(user.id).last();
-        if (match) return match;
-      }
-      return db.settings_personal.toCollection().last();
+      if (!user?.id) return undefined;
+      return db.settings_personal.where('userId').equals(user.id).last();
     },
     [tenant?.id, user?.id]
   );
@@ -88,6 +86,58 @@ function AuthenticatedShell() {
   const transactionsList = useLiveQuery(() => db.transactions.toArray(), [tenant?.id]) || [];
   const noticesList = useLiveQuery(() => db.church_notices.toArray(), [tenant?.id]) || [];
   const eventsSignature = eventsList.map(e => `${e.id}:${e.date}:${e.time || ''}:${e.reminderSet !== false}`).join('|');
+
+  const dueEventReminders = useMemo(() => {
+    const today = new Date();
+    const todayMidnight = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+    const parseLocalDate = (ymd?: string): Date | null => {
+      if (!ymd) return null;
+      const parts = ymd.split('-').map(Number);
+      if (parts.length !== 3 || parts.some(Number.isNaN)) return null;
+      return new Date(parts[0], parts[1] - 1, parts[2]);
+    };
+
+    const items: Array<{
+      id: number | string;
+      name: string;
+      whenLabel: string;
+      time: string;
+      venue: string;
+      daysUntil: number;
+      urgent: boolean;
+    }> = [];
+
+    for (const ev of eventsList) {
+      if (ev.reminderSet === false || !ev.date) continue;
+      const start = parseLocalDate(ev.date);
+      if (!start) continue;
+      const end = parseLocalDate(ev.endDate) || start;
+      const daysUntil = Math.round((start.getTime() - todayMidnight.getTime()) / (1000 * 60 * 60 * 24));
+      const endsInFuture = end.getTime() >= todayMidnight.getTime();
+
+      if (daysUntil < 0 && !endsInFuture) continue;
+      if (daysUntil > 14) continue;
+
+      let whenLabel = `In ${daysUntil} days (${ev.date})`;
+      if (daysUntil <= 0 && endsInFuture) {
+        whenLabel = daysUntil === 0 ? 'Today' : `Happening Now (ends ${ev.endDate})`;
+      } else if (daysUntil === 1) {
+        whenLabel = 'Tomorrow';
+      }
+
+      items.push({
+        id: ev.id ?? ev.syncId ?? ev.name,
+        name: ev.name,
+        whenLabel,
+        time: ev.time || '',
+        venue: ev.venue || '',
+        daysUntil: Math.max(0, daysUntil),
+        urgent: daysUntil <= 1
+      });
+    }
+
+    return items.sort((a, b) => a.daysUntil - b.daysUntil);
+  }, [eventsList]);
 
   // Reset and collapse dropdowns on click-away mousedown or Escape key
   useEffect(() => {
@@ -702,6 +752,60 @@ function AuthenticatedShell() {
             </button>
           </div>
         </header>
+
+        {/* Minimal Floating Left-to-Right Event Due-Date Reminder Carousel */}
+        {dueEventReminders.length > 0 && !hideEventTicker && (
+          <div
+            role="region"
+            aria-label="Upcoming Event Due Dates"
+            className="relative z-30 h-7 bg-midnight-900/75 backdrop-blur-md border-b border-midnight-800/70 flex items-center gap-2 px-3 md:px-6 shrink-0 marquee-group overflow-hidden"
+          >
+            <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-gold-400 shrink-0 pr-2 border-r border-midnight-800">
+              <Calendar className="w-3 h-3 shrink-0" />
+              <span className="hidden sm:inline">Events Due</span>
+            </span>
+
+            <div className="flex-1 overflow-hidden">
+              <div className="animate-marquee-ltr whitespace-nowrap text-[11px] font-medium text-slate-300">
+                {[0, 1].map((dupIdx) => (
+                  <div key={dupIdx} className="inline-flex items-center gap-6 pr-10">
+                    {dueEventReminders.map((ev) => (
+                      <button
+                        key={`${dupIdx}-${ev.id}`}
+                        type="button"
+                        onClick={() => navigate(`/events?eventId=${ev.id}`)}
+                        className="inline-flex items-center gap-1.5 hover:text-gold-400 transition cursor-pointer"
+                      >
+                        <span className={ev.urgent ? 'text-gold-400 font-bold' : 'text-slate-200 font-semibold'}>
+                          {ev.whenLabel}
+                        </span>
+                        <span className="text-slate-600">·</span>
+                        <span className="text-slate-100 font-medium">{ev.name}</span>
+                        {ev.time && (
+                          <span className="text-slate-400 font-mono tabular-nums">{ev.time}</span>
+                        )}
+                        {ev.venue && (
+                          <span className="text-slate-400">({ev.venue})</span>
+                        )}
+                        <span className="text-slate-600 pl-2">•</span>
+                      </button>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setHideEventTicker(true)}
+              className="p-0.5 rounded text-slate-500 hover:text-slate-200 transition shrink-0 cursor-pointer"
+              title="Hide event reminder bar"
+              aria-label="Hide event reminder carousel"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        )}
 
         <main className="flex-1 overflow-y-auto p-3 md:p-8 flex flex-col justify-between">
           <div className="mx-auto max-w-full w-full">

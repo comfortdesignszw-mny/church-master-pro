@@ -5,6 +5,7 @@ import { Users, Wallet, Calendar as CalendarIcon, TrendingUp, Plus, UserPlus, Fi
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { Link } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
+import { useDailyBibleVerse } from "@/lib/verseOfTheDay";
 
 export function Dashboard() {
   const { permissions, tenant, isLocalSandbox, syncState } = useAuth();
@@ -22,75 +23,7 @@ export function Dashboard() {
   const activeEventsCount = events.length; 
 
   const [activeEventSlide, setActiveEventSlide] = React.useState(0);
-
-  // Verse of the Day Pre-sets (guaranteed 100% offline loaded from local storage / memory)
-  const versesList = React.useMemo(() => [
-    { book: "John", chapter: 1, verse: 1, text: "In the beginning was the Word, and the Word was with God, and the Word was God.", ref: "John 1:1" },
-    { book: "John", chapter: 1, verse: 4, text: "In him was life; and the life was the light of men.", ref: "John 1:4" },
-    { book: "John", chapter: 1, verse: 5, text: "And the light shineth in darkness; and the darkness comprehended it not.", ref: "John 1:5" },
-    { book: "John", chapter: 1, verse: 12, text: "But as many as received him, to them gave he power to become the sons of God, even to them that believe on his name.", ref: "John 1:12" },
-    { book: "Genesis", chapter: 1, verse: 1, text: "In the beginning God created the heaven and the earth.", ref: "Genesis 1:1" },
-    { book: "Genesis", chapter: 1, verse: 3, text: "And God said, Let there be light: and there was light.", ref: "Genesis 1:3" },
-    { book: "Genesis", chapter: 1, verse: 4, text: "And God saw the light, that it was good: and God divided the light from the darkness.", ref: "Genesis 1:4" },
-    { book: "Genesis", chapter: 1, verse: 12, text: "And the earth brought forth grass, and herb yielding seed after his kind, and the tree yielding fruit, whose seed was in itself...", ref: "Genesis 1:12" },
-    { book: "Psalms", chapter: 23, verse: 1, text: "The Lord is my shepherd; I shall not want. He maketh me to lie down in green pastures.", ref: "Psalms 23:1" },
-    { book: "Romans", chapter: 12, verse: 2, text: "And be not conformed to this world: but be ye transformed by the renewing of your mind.", ref: "Romans 12:2" },
-    { book: "John", chapter: 1, verse: 9, text: "That was the true Light, which lighteth every man that cometh into the world.", ref: "John 1:9" },
-    { book: "John", chapter: 1, verse: 3, text: "All things were made by him; and without him was not any thing made that was made.", ref: "John 1:3" }
-  ], []);
-
-  // Zero HTTP handshake startup - reads strictly from local memory and localStorage
-  const [activeVerse, setActiveVerse] = React.useState(() => {
-    try {
-      const saved = localStorage.getItem("church_master_daily_verse");
-      if (saved) return JSON.parse(saved);
-    } catch {
-      // safe fallback
-    }
-    const today = new Date();
-    const dayStr = today.getDate();
-    return versesList[dayStr % versesList.length];
-  });
-
-  const [isFetchingOnlineVerse, setIsFetchingOnlineVerse] = React.useState(false);
-  const [onlineVerseStatus, setOnlineVerseStatus] = React.useState<string>("");
-
-  const handleFetchOnlineVerse = async () => {
-    if (!navigator.onLine) {
-      setOnlineVerseStatus("Offline: Internet connection required for online verse API");
-      setTimeout(() => setOnlineVerseStatus(""), 4000);
-      return;
-    }
-
-    setIsFetchingOnlineVerse(true);
-    setOnlineVerseStatus("Requesting online verse...");
-    try {
-      const res = await fetch("https://labs.bible.org/api/?passage=votd&type=json");
-      if (!res.ok) throw new Error("Server responded with error");
-      const data = await res.json();
-      if (data && data[0]) {
-        const item = data[0];
-        const newVerse = {
-          book: item.bookname,
-          chapter: Number(item.chapter) || 1,
-          verse: Number(item.verse) || 1,
-          text: item.text,
-          ref: `${item.bookname} ${item.chapter}:${item.verse}`
-        };
-        setActiveVerse(newVerse);
-        localStorage.setItem("church_master_daily_verse", JSON.stringify(newVerse));
-        setOnlineVerseStatus("Online verse updated & saved locally!");
-        setTimeout(() => setOnlineVerseStatus(""), 3500);
-      }
-    } catch (err: any) {
-      setOnlineVerseStatus("Remote fetch failed. Continuing with local scriptures.");
-      setTimeout(() => setOnlineVerseStatus(""), 3500);
-    } finally {
-      setIsFetchingOnlineVerse(false);
-    }
-  };
-
-  const displayVerse = activeVerse;
+  const dailyVerse = useDailyBibleVerse(tenant?.id);
 
   const totalIncome = transactions.filter(t => t.type === 'income').reduce((sum, t) => sum + t.amount, 0);
   const totalExpense = transactions.filter(t => t.type === 'expense').reduce((sum, t) => sum + t.amount, 0);
@@ -330,29 +263,19 @@ export function Dashboard() {
                 <Sparkles className="w-4 h-4 text-gold-400" />
                 <h3 className="text-xs font-bold uppercase tracking-wider text-gold-400">Verse of the Day</h3>
               </div>
-              <button
-                onClick={handleFetchOnlineVerse}
-                disabled={isFetchingOnlineVerse}
-                title="Fetch updated verse from online API (requires internet)"
-                className="text-[10px] px-2.5 py-1 rounded-md bg-midnight-800 hover:bg-midnight-700 text-slate-300 hover:text-white border border-midnight-700 font-medium transition flex items-center gap-1 cursor-pointer disabled:opacity-50"
-              >
-                {isFetchingOnlineVerse ? "Syncing..." : "Online Sync"}
-              </button>
+              <span className="text-[10px] px-2 py-0.5 rounded bg-midnight-800/80 text-slate-300 border border-midnight-700 font-semibold">
+                {dailyVerse.language} · {dailyVerse.version}
+              </span>
             </div>
-            {onlineVerseStatus && (
-              <div className="mb-2 px-2.5 py-1.5 text-[11px] rounded-md bg-midnight-950/90 border border-midnight-700 text-gold-400">
-                {onlineVerseStatus}
-              </div>
-            )}
             <p className="text-slate-200 text-xs md:text-sm font-medium italic leading-relaxed text-left relative z-10">
-              "{displayVerse.text}"
+              &ldquo;{dailyVerse.text}&rdquo;
             </p>
             <div className="flex justify-between items-center mt-4 pt-3 border-t border-midnight-800 relative z-10">
               <span className="text-[11px] font-semibold text-slate-400 font-mono uppercase tracking-wider">
-                {displayVerse.ref}
+                {dailyVerse.reference}
               </span>
               <Link 
-                to={`/bible-study?book=${displayVerse.book}&chapter=${displayVerse.chapter}`}
+                to={`/bible-study?book=${encodeURIComponent(dailyVerse.book)}&chapter=${dailyVerse.chapter}`}
                 className="inline-flex items-center gap-1 bg-midnight-950 hover:bg-gold-500 hover:text-midnight-950 border border-midnight-700 text-slate-200 text-[11px] font-bold px-3 py-1.5 rounded-lg transition cursor-pointer"
               >
                 Study Verse

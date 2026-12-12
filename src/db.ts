@@ -1,4 +1,9 @@
-import Dexie, { type Table, type Transaction as DexieTransaction } from 'dexie';
+import Dexie, { type PromiseExtended, type Table, type Transaction as DexieTransaction } from 'dexie';
+import {
+  CHURCH_DB_EXPECTED_STORES,
+  consumePendingIndexedDbBackup,
+  ensureCompatibleIndexedDbSchema
+} from '@/lib/idbRepair';
 
 export type SyncTableName =
   | 'members'
@@ -462,6 +467,66 @@ export class ChurchMasterDatabase extends Dexie {
         });
       });
     }
+
+    this.on('ready', async () => {
+      const backup = consumePendingIndexedDbBackup(this.name);
+      if (!backup) return;
+      const prevFlag = applyingRemoteSync;
+      applyingRemoteSync = true;
+      try {
+        for (const [storeName, rawRows] of Object.entries(backup)) {
+          if (!Array.isArray(rawRows) || rawRows.length === 0) continue;
+          if (!this.tables.some(t => t.name === storeName)) continue;
+          try {
+            const tbl = this.table(storeName);
+            const cleanedRows = rawRows.map(item => {
+              const row = { ...(item as Record<string, unknown>) };
+              if (storeName === 'bible_versions' && typeof row.id !== 'number') {
+                delete row.id;
+              }
+              return row;
+            });
+            await tbl.bulkPut(cleanedRows);
+          } catch {
+            // Skip any single malformed legacy row without blocking restoration
+          }
+        }
+      } finally {
+        applyingRemoteSync = prevFlag;
+      }
+    });
+  }
+
+  private pendingOpenPromise: PromiseExtended<this> | null = null;
+
+  override open(): PromiseExtended<this> {
+    if (this.isOpen()) {
+      return super.open() as PromiseExtended<this>;
+    }
+    if (this.pendingOpenPromise) {
+      return this.pendingOpenPromise;
+    }
+    const run = async (): Promise<this> => {
+      try {
+        await ensureCompatibleIndexedDbSchema(this.name, CHURCH_DB_EXPECTED_STORES);
+        try {
+          return (await super.open()) as this;
+        } catch (err: unknown) {
+          const errObj = err as { name?: string; message?: string };
+          const msg = String(errObj?.message || err || '');
+          if (errObj?.name === 'UpgradeError' || msg.includes('changing primary key') || msg.includes('UpgradeError')) {
+            await ensureCompatibleIndexedDbSchema(this.name, CHURCH_DB_EXPECTED_STORES, true);
+            this.close({ disableAutoOpen: false });
+            return (await super.open()) as this;
+          }
+          throw err;
+        }
+      } finally {
+        this.pendingOpenPromise = null;
+      }
+    };
+    this.pendingOpenPromise = Dexie.Promise.resolve(run()) as PromiseExtended<this>;
+    return this.pendingOpenPromise;
   }
 }
 

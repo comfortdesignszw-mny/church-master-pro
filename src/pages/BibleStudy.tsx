@@ -1,13 +1,17 @@
 import React, { useState, useEffect, useRef } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
-import { db, type BibleVersion, type BibleInteraction, type StudyNote } from "@/db";
+import { db, setApplyingRemoteSync, type BibleVersion, type BibleInteraction, type ChurchNotice, type StudyNote } from "@/db";
 import { jsPDF } from "jspdf";
-import { useSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { BibleStudyGroups } from "@/components/BibleStudyGroups";
 import { useAuth } from "@/lib/auth";
+import { fetchWithRetry } from "@/lib/api";
+import { dispatchPushNotification } from "@/lib/notifications";
+import { broadcastWorkspaceSyncEvent } from "@/lib/sync";
 import {
   BookOpen, Download, Highlighter, Bookmark, Copy, Plus, Trash2,
-  FileText, CheckCircle2, AlertCircle, Link, Sparkles, BookMarked, ToggleLeft, ToggleRight, RefreshCw, Lock
+  FileText, CheckCircle2, AlertCircle, Link, Sparkles, BookMarked, ToggleLeft, ToggleRight, RefreshCw, Lock,
+  Pencil, Share2, Megaphone, Save, ExternalLink, Mail, MessageCircle, Send, Check, X
 } from "lucide-react";
 
 const BIBLE_PRESET_CDNS = [
@@ -63,7 +67,8 @@ const BIBLE_PRESET_CDNS = [
 
 // Robust high-fidelity offline & cloud-synced Bible Study Suite
 export function BibleStudy() {
-  const { syncNow, isLocalSandbox, permissions } = useAuth();
+  const { user, tenant, getAuthToken, syncNow, isLocalSandbox, permissions } = useAuth();
+  const navigate = useNavigate();
 
   // Dexie integrations
   const allInstalledVersions = useLiveQuery(() => db.bible_versions.toArray()) || [];
@@ -108,8 +113,16 @@ export function BibleStudy() {
   // Search filter
   const [searchQuery, setSearchQuery] = useState("");
 
+  // Journal CRUD + Share controls
+  const [confirmDeleteNoteId, setConfirmDeleteNoteId] = useState<number | null>(null);
+  const [shareNoteTarget, setShareNoteTarget] = useState<StudyNote | null>(null);
+  const [noticeHeadingDraft, setNoticeHeadingDraft] = useState<string>("");
+  const [publishingNotice, setPublishingNotice] = useState<boolean>(false);
+  const [copiedShareText, setCopiedShareText] = useState<boolean>(false);
+
   // Editor refs
   const editorRef = useRef<HTMLDivElement>(null);
+  const noteTitleInputRef = useRef<HTMLInputElement>(null);
   const activeNote = notes.find(n => n.id === activeNoteId);
 
   // Purge legacy incomplete SEED records and sync shared workspace Bibles before auto-hydrating KJV
@@ -161,7 +174,7 @@ export function BibleStudy() {
     } else if (editorRef.current) {
       editorRef.current.innerHTML = "";
     }
-  }, [activeNoteId]);
+  }, [activeNoteId, showNotepad]);
 
   // Setup prompt helper
   const triggerAlert = (text: string, type: "success" | "error" | "info" = "info") => {
@@ -458,36 +471,195 @@ export function BibleStudy() {
     triggerAlert("New linked notepad created successfully.", "success");
   };
 
-  const handleDeleteNote = async (id: number) => {
-    if (!permissions.canWriteBibleStudy) return;
-    if (confirm("Are you sure you want to discard this study notepad?")) {
-      await db.study_notes.delete(id);
-      if (activeNoteId === id) setActiveNoteId(null);
-      triggerAlert("Note discarded.", "info");
+  const VERSE_LINK_REGEX = /(?:Genesis|Exodus|Leviticus|Numbers|Deuteronomy|Joshua|Judges|Ruth|1\s+Samuel|2\s+Samuel|1\s+Kings|2\s+Kings|1\s+Chronicles|2\s+Chronicles|Ezra|Nehemiah|Esther|Job|Psalms|Proverbs|Ecclesiastes|Song\s+of\s+Solomon|Isaiah|Jeremiah|Lamentations|Ezekiel|Daniel|Hosea|Joel|Amos|Obadiah|Jonah|Micah|Nahum|Habakkuk|Zephaniah|Haggai|Zechariah|Malachi|Matthew|Mark|Luke|John|Acts|Romans|1\s+Corinthians|2\s+Corinthians|Galatians|Ephesians|Philippians|Colossians|1\s+Thessalonians|2\s+Thessalonians|1\s+Timothy|2\s+Timothy|Titus|Philemon|Hebrews|James|1\s+Peter|2\s+Peter|1\s+John|2\s+John|3\s+John|Jude|Revelation)\s+\d+(?::\d+)?/gi;
+
+  const extractNotePlainText = (note: StudyNote): string => {
+    const raw = (note.rawContent || "").trim();
+    if (raw) return raw;
+    try {
+      const parsed = new DOMParser().parseFromString(note.htmlContent || "", "text/html");
+      return (parsed.body.textContent || "").replace(/\s+\n/g, "\n").trim();
+    } catch {
+      return "";
     }
   };
 
-  // Debounced auto saver for ContentEditable
-  const saveTimerRef = useRef<NodeJS.Timeout | null>(null);
-  const saveCurrentContent = () => {
-    if (!activeNoteId || !editorRef.current) return;
+  const handleEditNote = (note: StudyNote) => {
+    if (!note.id) return;
+    setActiveNoteId(note.id);
+    setShowNotepad(true);
+    setConfirmDeleteNoteId(null);
+    setTimeout(() => {
+      if (editorRef.current) {
+        editorRef.current.focus();
+      } else {
+        noteTitleInputRef.current?.focus();
+      }
+    }, 80);
+  };
+
+  const handleOpenShareNote = async (note: StudyNote) => {
+    let targetNote = note;
+    if (note.id === activeNoteId && editorRef.current) {
+      const latest = await flushSaveCurrentContent();
+      if (latest) targetNote = latest;
+    }
+    setShareNoteTarget(targetNote);
+    setNoticeHeadingDraft(targetNote.title || "Bible Study Journal Note");
+    setCopiedShareText(false);
+  };
+
+  const handleConfirmDeleteNote = async (id: number) => {
+    if (!permissions.canWriteBibleStudy) return;
+    await db.study_notes.delete(id);
+    if (activeNoteId === id) setActiveNoteId(null);
+    setConfirmDeleteNoteId(null);
+    triggerAlert("Journal note deleted.", "info");
+  };
+
+  // Debounced + manual flush saver for ContentEditable
+  const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const flushSaveCurrentContent = async (showSavedToast = false): Promise<StudyNote | null> => {
+    if (!activeNoteId || !editorRef.current || !permissions.canWriteBibleStudy) return null;
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
     const html = editorRef.current.innerHTML;
     const txt = editorRef.current.innerText || "";
+    const matches = txt.match(VERSE_LINK_REGEX) || [];
+    const uniqueVerses: string[] = Array.from(new Set(matches));
+    const updatedAt = new Date().toISOString();
 
+    await db.study_notes.update(activeNoteId, {
+      htmlContent: html,
+      rawContent: txt,
+      linkedVerses: uniqueVerses,
+      updatedAt
+    });
+    if (showSavedToast) {
+      triggerAlert("Journal note changes saved.", "success");
+    }
+    const updated = await db.study_notes.get(activeNoteId);
+    return updated || null;
+  };
+
+  const saveCurrentContent = () => {
+    if (!activeNoteId || !editorRef.current || !permissions.canWriteBibleStudy) return;
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = setTimeout(async () => {
-      // Intelligently parse verse links from text (e.g., "John 3:16" or "Genesis 1:12")
-      const regex = /(?:Genesis|Exodus|Leviticus|Numbers|Deuteronomy|Joshua|Judges|Ruth|1\s+Samuel|2\s+Samuel|1\s+Kings|2\s+Kings|1\s+Chronicles|2\s+Chronicles|Ezra|Nehemiah|Esther|Job|Psalms|Proverbs|Ecclesiastes|Song\s+of\s+Solomon|Isaiah|Jeremiah|Lamentations|Ezekiel|Daniel|Hosea|Joel|Amos|Obadiah|Jonah|Micah|Nahum|Habakkuk|Zephaniah|Haggai|Zechariah|Malachi|Matthew|Mark|Luke|John|Acts|Romans|1\s+Corinthians|2\s+Corinthians|Galatians|Ephesians|Philippians|Colossians|1\s+Thessalonians|2\s+Thessalonians|1\s+Timothy|2\s+Timothy|Titus|Philemon|Hebrews|James|1\s+Peter|2\s+Peter|1\s+John|2\s+John|3\s+John|Jude|Revelation)\s+\d+:\d+/gi;
-      const matches = txt.match(regex) || [];
-      const uniqueVerses: string[] = Array.from(new Set(matches));
+    saveTimerRef.current = setTimeout(() => {
+      void flushSaveCurrentContent(false);
+    }, 650);
+  };
 
-      await db.study_notes.update(activeNoteId, {
-        htmlContent: html,
-        rawContent: txt,
-        linkedVerses: uniqueVerses,
-        updatedAt: new Date().toISOString()
+  const buildSharePayloadText = (note: StudyNote): string => {
+    const churchName = tenant?.name || "Church Master Pro";
+    const plain = extractNotePlainText(note);
+    const refs =
+      note.linkedVerses && note.linkedVerses.length > 0
+        ? `\n\nScripture References: ${note.linkedVerses.join(", ")}`
+        : "";
+    return `${note.title || "Bible Study Note"}\n\n${plain}${refs}\n\n— Shared from ${churchName}`;
+  };
+
+  const handleShareNoteToNotices = async () => {
+    if (!shareNoteTarget || !user || !tenant) return;
+    if (!permissions.canWriteNotices) {
+      triggerAlert("Only Church Admin, Secretary, or Finance Secretary can publish directly to Church Notices.", "error");
+      return;
+    }
+
+    const heading = noticeHeadingDraft.trim() || shareNoteTarget.title || "Bible Study Reflection";
+    const plainBody = extractNotePlainText(shareNoteTarget);
+    const refsLine =
+      shareNoteTarget.linkedVerses && shareNoteTarget.linkedVerses.length > 0
+        ? `\n\nScripture References: ${shareNoteTarget.linkedVerses.join(" · ")}`
+        : "";
+    const fullBody = `${plainBody || shareNoteTarget.title}${refsLine}`.trim();
+
+    setPublishingNotice(true);
+    try {
+      const syncId = crypto.randomUUID();
+      const token = getAuthToken();
+      localStorage.setItem(`cm_notices_seeded_${tenant.id}`, "1");
+
+      if (!isLocalSandbox && navigator.onLine) {
+        const res = await fetchWithRetry("/api/notices", {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+            ...(token ? { Authorization: `Bearer ${token}` } : {})
+          },
+          body: JSON.stringify({
+            syncId,
+            heading,
+            body: fullBody,
+            bannerImage: "",
+            attachments: [],
+            taggedUsers: []
+          })
+        });
+        const raw = await res.text();
+        let data: { notice?: ChurchNotice; error?: string } | null = null;
+        try {
+          data = raw ? JSON.parse(raw) : null;
+        } catch {
+          data = null;
+        }
+        if (!res.ok || !data?.notice) {
+          throw new Error(data?.error || `Failed to share note to Notices (HTTP ${res.status})`);
+        }
+        setApplyingRemoteSync(true);
+        try {
+          await db.church_notices.put(data.notice);
+        } finally {
+          setApplyingRemoteSync(false);
+        }
+        broadcastWorkspaceSyncEvent(tenant.id, "notice_created");
+      } else {
+        const now = new Date().toISOString();
+        await db.church_notices.add({
+          syncId,
+          heading,
+          body: fullBody,
+          bannerImage: "",
+          attachments: [],
+          taggedUsers: [],
+          likes: [],
+          authorUserId: user.id,
+          authorName: user.fullName,
+          authorRole: user.role,
+          authorAvatar: user.profileImage || "",
+          createdAt: now,
+          editedAt: null,
+          editedByUserId: null,
+          editedByName: null,
+          editedByRole: null,
+          isAdminEdited: false,
+          updatedAt: now
+        });
+      }
+
+      const preview = fullBody.length > 110 ? `${fullBody.slice(0, 107)}...` : fullBody;
+      void dispatchPushNotification({
+        tenantId: tenant.id,
+        title: `Church Notice: ${heading}`,
+        body: `${user.fullName}: ${preview}`,
+        category: "notice",
+        route: "/notices",
+        tag: `notice-push-${tenant.id}-${syncId}`
       });
-    }, 800);
+
+      setShareNoteTarget(null);
+      triggerAlert("Journal note shared to Church Notices!", "success");
+    } catch (err: any) {
+      triggerAlert(err?.message || "Could not publish journal note to Notices.", "error");
+    } finally {
+      setPublishingNotice(false);
+    }
   };
 
   // Verse context controls
@@ -943,39 +1115,89 @@ export function BibleStudy() {
                 </button>
               </div>
             ) : (
-              <div className="space-y-2 max-h-[300px] overflow-y-auto pr-1">
+              <div className="space-y-2 max-h-[340px] overflow-y-auto pr-1">
                 {notes.map(note => {
                   const isNoteActive = note.id === activeNoteId;
+                  const isConfirmingDelete = note.id === confirmDeleteNoteId;
                   return (
                     <div
                       key={note.id}
-                      className={`p-2.5 rounded-lg border flex items-center justify-between gap-2 group transition ${
+                      className={`p-2.5 rounded-lg border space-y-2 transition ${
                         isNoteActive
-                          ? "bg-emerald-950/20 border-emerald-600/30 text-slate-200"
+                          ? "bg-emerald-950/20 border-emerald-600/35 text-slate-200"
                           : "bg-midnight-950/40 border-midnight-800 hover:border-midnight-700 text-slate-400 hover:text-slate-200"
                       }`}
                     >
-                      <button
-                        onClick={() => {
-                          setActiveNoteId(note.id!);
-                          setShowNotepad(true);
-                        }}
-                        className="text-xs text-left font-semibold truncate flex-1 leading-normal"
-                      >
-                        {note.title}
-                        <span className="block text-[9px] text-slate-500 font-normal mt-0.5 font-mono">
-                          {new Date(note.updatedAt).toLocaleDateString()} • {note.linkedVerses?.length || 0} links
-                        </span>
-                      </button>
-
-                      {permissions.canWriteBibleStudy && (
+                      <div className="flex items-start justify-between gap-2">
                         <button
-                          onClick={() => handleDeleteNote(note.id!)}
-                          className="text-slate-500 hover:text-rose-500 opacity-0 group-hover:opacity-100 transition shrink-0"
-                          title="Delete Journal Note"
+                          type="button"
+                          onClick={() => {
+                            setActiveNoteId(note.id!);
+                            setShowNotepad(true);
+                          }}
+                          className="text-xs text-left font-semibold truncate flex-1 leading-normal cursor-pointer"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <span className="block truncate">{note.title}</span>
+                          <span className="block text-[9px] text-slate-500 font-normal mt-0.5 font-mono tabular-nums">
+                            {new Date(note.updatedAt).toLocaleDateString()} · {note.linkedVerses?.length || 0} links
+                          </span>
                         </button>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          {permissions.canWriteBibleStudy && (
+                            <button
+                              type="button"
+                              onClick={() => handleEditNote(note)}
+                              className="p-1.5 rounded text-slate-400 hover:text-gold-400 hover:bg-midnight-800 transition cursor-pointer"
+                              title="Edit journal note"
+                              aria-label={`Edit ${note.title}`}
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenShareNote(note)}
+                            className="p-1.5 rounded text-slate-400 hover:text-blue-400 hover:bg-midnight-800 transition cursor-pointer"
+                            title="Share to Church Notices or Social"
+                            aria-label={`Share ${note.title}`}
+                          >
+                            <Share2 className="w-3.5 h-3.5" />
+                          </button>
+                          {permissions.canWriteBibleStudy && (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteNoteId(isConfirmingDelete ? null : note.id!)}
+                              className="p-1.5 rounded text-slate-400 hover:text-rose-400 hover:bg-midnight-800 transition cursor-pointer"
+                              title="Delete journal note"
+                              aria-label={`Delete ${note.title}`}
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {isConfirmingDelete && permissions.canWriteBibleStudy && (
+                        <div className="flex items-center justify-between gap-2 pt-2 border-t border-midnight-800/80 text-[11px]">
+                          <span className="text-rose-400 font-medium">Delete this note?</span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteNoteId(null)}
+                              className="px-2 py-0.5 rounded bg-midnight-900 text-slate-300 hover:text-white cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleConfirmDeleteNote(note.id!)}
+                              className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-semibold cursor-pointer"
+                            >
+                              Delete
+                            </button>
+                          </div>
+                        </div>
                       )}
                     </div>
                   );
@@ -1191,11 +1413,12 @@ export function BibleStudy() {
             <div className="bg-midnight-900 border border-midnight-800 rounded-xl overflow-hidden neon-glow flex flex-col h-[500px] lg:h-full animate-in slide-in-from-right-4 fade-in duration-200">
               
               {/* Document/Notepad Header Title Input */}
-              <div className="p-4 bg-midnight-950 border-b border-midnight-800 flex items-center justify-between gap-4 shrink-0">
+              <div className="p-4 bg-midnight-950 border-b border-midnight-800 flex items-center justify-between gap-3 shrink-0">
                 <div className="flex-1 min-w-0">
                   {activeNote ? (
-                    <input 
-                      type="text" 
+                    <input
+                      ref={noteTitleInputRef}
+                      type="text"
                       readOnly={!permissions.canWriteBibleStudy}
                       value={activeNote.title}
                       onChange={async (e) => {
@@ -1212,16 +1435,45 @@ export function BibleStudy() {
                   ) : (
                     <h4 className="text-slate-400 font-bold text-sm">Offline Study Pad</h4>
                   )}
-                  <p className="text-[9px] text-slate-500 font-mono tracking-normal uppercase">
-                    {activeNote ? `Auto-Saved • ${new Date(activeNote.updatedAt).toLocaleTimeString()}` : "Create or activate note below"}
+                  <p className="text-[10px] text-slate-500 font-mono tracking-normal tabular-nums">
+                    {activeNote ? `Saved · ${new Date(activeNote.updatedAt).toLocaleTimeString()}` : "Select or create a journal note"}
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <span className="text-[10px] bg-emerald-950 text-emerald-400 border border-emerald-500/20 px-2 py-0.5 rounded font-black tracking-widest uppercase">
-                    IndexedDB
-                  </span>
-                </div>
+                {activeNote && (
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {permissions.canWriteBibleStudy && (
+                      <button
+                        type="button"
+                        onClick={() => void flushSaveCurrentContent(true)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-emerald-600/15 border border-emerald-500/30 text-emerald-400 hover:bg-emerald-600/25 text-xs font-semibold transition cursor-pointer"
+                        title="Save note changes now"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">Save</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenShareNote(activeNote)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-gold-500/15 border border-gold-500/35 text-gold-400 hover:bg-gold-500/25 text-xs font-semibold transition cursor-pointer"
+                      title="Share note to Notices or Social"
+                    >
+                      <Share2 className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">Share</span>
+                    </button>
+                    {permissions.canWriteBibleStudy && (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteNoteId(activeNote.id!)}
+                        className="p-1.5 rounded-md bg-midnight-900 border border-midnight-800 text-slate-400 hover:text-rose-400 hover:border-rose-500/40 transition cursor-pointer"
+                        title="Delete active journal note"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Rich text formatting action toolbar bar */}
@@ -1351,6 +1603,208 @@ export function BibleStudy() {
       )}
 
       {studyTab === 'groups' && <BibleStudyGroups />}
+
+      {/* Share Journal Note Modal (Church Notices + External Social Channels) */}
+      {shareNoteTarget && (() => {
+        const shareText = buildSharePayloadText(shareNoteTarget);
+        const shareUrl = `${window.location.origin}/bible-study`;
+        const encodedText = encodeURIComponent(shareText);
+        const encodedUrl = encodeURIComponent(shareUrl);
+        const encodedTitle = encodeURIComponent(shareNoteTarget.title || "Bible Study Note");
+
+        return (
+          <div
+            className="fixed inset-0 z-[260] bg-[#020617]/80 backdrop-blur-sm flex items-center justify-center p-4"
+            onClick={() => {
+              if (!publishingNotice) setShareNoteTarget(null);
+            }}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Share Journal Note"
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-lg bg-midnight-900 border border-midnight-700 rounded-2xl shadow-2xl overflow-hidden"
+            >
+              <div className="px-5 py-4 border-b border-midnight-800 flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-display font-bold text-white">Share Journal Note</h3>
+                  <p className="text-xs text-slate-400 truncate max-w-xs">{shareNoteTarget.title}</p>
+                </div>
+                <button
+                  type="button"
+                  disabled={publishingNotice}
+                  onClick={() => setShareNoteTarget(null)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-midnight-800 cursor-pointer"
+                  aria-label="Close share dialog"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-5 max-h-[80vh] overflow-y-auto">
+                {/* Preview */}
+                <div className="p-3.5 rounded-xl bg-midnight-950 border border-midnight-800 text-xs text-slate-300 leading-relaxed max-h-32 overflow-y-auto whitespace-pre-wrap">
+                  {extractNotePlainText(shareNoteTarget) || shareNoteTarget.title}
+                </div>
+
+                {/* 1. Share to Church Notices */}
+                <div className="p-4 rounded-xl bg-midnight-950/70 border border-midnight-800 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Megaphone className="w-4 h-4 text-gold-400 shrink-0" />
+                      <h4 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                        Church Notice Board
+                      </h4>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShareNoteTarget(null);
+                        navigate("/notices");
+                      }}
+                      className="text-[11px] font-semibold text-gold-400 hover:underline inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      Open Notices
+                      <ExternalLink className="w-3 h-3" />
+                    </button>
+                  </div>
+
+                  {permissions.canWriteNotices ? (
+                    <div className="space-y-2.5">
+                      <input
+                        type="text"
+                        value={noticeHeadingDraft}
+                        onChange={(e) => setNoticeHeadingDraft(e.target.value)}
+                        maxLength={200}
+                        placeholder="Notice heading..."
+                        className="w-full bg-midnight-900 border border-midnight-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-gold-500"
+                      />
+                      <button
+                        type="button"
+                        disabled={publishingNotice}
+                        onClick={() => void handleShareNoteToNotices()}
+                        className="w-full py-2.5 px-4 rounded-lg bg-gold-500 hover:bg-gold-400 text-[#020617] text-xs font-bold inline-flex items-center justify-center gap-2 transition disabled:opacity-50 cursor-pointer"
+                      >
+                        <Megaphone className="w-3.5 h-3.5" />
+                        {publishingNotice ? "Publishing to Notices..." : "Publish Directly to Church Notices"}
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="text-xs text-slate-400 leading-relaxed">
+                      Only Church Admin, Secretary, or Finance Secretary can publish directly to the Notice Board. You can still share this study note via social apps or copy it below.
+                    </p>
+                  )}
+                </div>
+
+                {/* 2. External Social & Messaging Channels */}
+                <div className="space-y-2.5">
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                    Share Outside App
+                  </h4>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {typeof navigator !== "undefined" && typeof navigator.share === "function" && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await navigator.share({
+                              title: shareNoteTarget.title,
+                              text: shareText,
+                              url: shareUrl
+                            });
+                          } catch {
+                            // User cancelled
+                          }
+                        }}
+                        className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-midnight-950 border border-midnight-800 hover:border-gold-500/50 text-xs font-semibold text-slate-200 transition cursor-pointer"
+                      >
+                        <Share2 className="w-3.5 h-3.5 text-gold-400" />
+                        Device Share
+                      </button>
+                    )}
+
+                    <a
+                      href={`https://wa.me/?text=${encodedText}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-midnight-950 border border-midnight-800 hover:border-emerald-500/50 text-xs font-semibold text-slate-200 transition"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5 text-emerald-400" />
+                      WhatsApp
+                    </a>
+
+                    <a
+                      href={`https://www.facebook.com/sharer/sharer.php?u=${encodedUrl}&quote=${encodedText}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-midnight-950 border border-midnight-800 hover:border-blue-500/50 text-xs font-semibold text-slate-200 transition"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5 text-blue-400" />
+                      Facebook
+                    </a>
+
+                    <a
+                      href={`https://twitter.com/intent/tweet?text=${encodedText}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-midnight-950 border border-midnight-800 hover:border-slate-500 text-xs font-semibold text-slate-200 transition"
+                    >
+                      <Send className="w-3.5 h-3.5 text-slate-300" />
+                      X / Twitter
+                    </a>
+
+                    <a
+                      href={`https://t.me/share/url?url=${encodedUrl}&text=${encodedText}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-midnight-950 border border-midnight-800 hover:border-sky-500/50 text-xs font-semibold text-slate-200 transition"
+                    >
+                      <Send className="w-3.5 h-3.5 text-sky-400" />
+                      Telegram
+                    </a>
+
+                    <a
+                      href={`mailto:?subject=${encodedTitle}&body=${encodedText}`}
+                      className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-midnight-950 border border-midnight-800 hover:border-amber-500/50 text-xs font-semibold text-slate-200 transition"
+                    >
+                      <Mail className="w-3.5 h-3.5 text-amber-400" />
+                      Email
+                    </a>
+
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(shareText);
+                          setCopiedShareText(true);
+                          triggerAlert("Formatted study note copied to clipboard.", "success");
+                          setTimeout(() => setCopiedShareText(false), 2000);
+                        } catch {
+                          triggerAlert("Clipboard access is blocked on this browser.", "error");
+                        }
+                      }}
+                      className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-midnight-950 border border-midnight-800 hover:border-gold-500/50 text-xs font-semibold text-slate-200 transition cursor-pointer col-span-2 sm:col-span-3"
+                    >
+                      {copiedShareText ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-emerald-400" />
+                          <span className="text-emerald-400">Copied Formatted Note</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5 text-slate-400" />
+                          <span>Copy Formatted Note Text</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
     </div>
   );

@@ -1,13 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLiveQuery } from 'dexie-react-hooks';
+import { useNavigate } from 'react-router-dom';
 import {
   AtSign,
   Bell,
+  BookOpen,
   Check,
+  Copy,
   Download,
   Edit3,
   FileSpreadsheet,
   FileText,
+  Gift,
   Heart,
   Image as ImageIcon,
   Maximize2,
@@ -20,6 +24,7 @@ import {
   Send,
   Share2,
   ShieldAlert,
+  Sparkles,
   Trash2,
   Upload,
   X
@@ -45,6 +50,7 @@ import {
 } from '@/lib/media';
 import { dispatchPushNotification, requestPushPermission } from '@/lib/notifications';
 import { broadcastWorkspaceSyncEvent } from '@/lib/sync';
+import { useDailyBibleVerse } from '@/lib/verseOfTheDay';
 
 interface DirectoryPerson {
   key: string;
@@ -219,8 +225,30 @@ function getAttachmentIcon(mimeType: string) {
   return <FileText className="w-4 h-4 text-gold-400 shrink-0" />;
 }
 
+function isMemberBirthdayToday(dob?: string, today: Date = new Date()): boolean {
+  const raw = String(dob || '').trim();
+  if (!raw) return false;
+  const targetMonth = today.getMonth() + 1;
+  const targetDay = today.getDate();
+
+  // YYYY-MM-DD or YYYY/MM/DD
+  const isoMatch = raw.match(/^\d{4}[-/](\d{1,2})[-/](\d{1,2})/);
+  if (isoMatch) {
+    return parseInt(isoMatch[1], 10) === targetMonth && parseInt(isoMatch[2], 10) === targetDay;
+  }
+  // DD/MM/YYYY or MM/DD/YYYY or MM-DD
+  const slashOrDash = raw.match(/^(\d{1,2})[-/](\d{1,2})(?:[-/]\d{2,4})?$/);
+  if (slashOrDash) {
+    const a = parseInt(slashOrDash[1], 10);
+    const b = parseInt(slashOrDash[2], 10);
+    return (a === targetMonth && b === targetDay) || (b === targetMonth && a === targetDay);
+  }
+  return false;
+}
+
 export function NoticeBoard() {
   const { user, tenant, permissions, isLocalSandbox, syncState, syncNow, getAuthToken, markServerReauthNeeded } = useAuth();
+  const navigate = useNavigate();
 
   const rawNotices = useLiveQuery(
     () => db.church_notices.orderBy('createdAt').reverse().toArray(),
@@ -234,6 +262,18 @@ export function NoticeBoard() {
 
   const notices = rawNotices || [];
   const replies = rawReplies || [];
+
+  // Today's Birthday Members for the floating Birthday Carousel strip
+  const todayBirthdays = useMemo(() => {
+    const now = new Date();
+    return membersList.filter(m => isMemberBirthdayToday(m.dob, now));
+  }, [membersList]);
+  const [birthdayBannerDismissed, setBirthdayBannerDismissed] = useState(false);
+
+  // Unified Daily Verse of the Day (shared with Dashboard, picked once per day across English, Shona & Ndebele)
+  const dailyVerse = useDailyBibleVerse(tenant?.id);
+  const [votdMinimized, setVotdMinimized] = useState(false);
+  const [votdCopied, setVotdCopied] = useState(false);
 
   const repliesByNotice = useMemo(() => {
     const map = new Map<string, NoticeReply[]>();
@@ -1006,6 +1046,47 @@ export function NoticeBoard() {
           )}
         </div>
       </div>
+
+      {/* Floating Single-Line Member Birthday Carousel (appears only when members celebrate birthdays today) */}
+      {todayBirthdays.length > 0 && !birthdayBannerDismissed && (
+        <div
+          role="region"
+          aria-label="Today's Church Member Birthdays"
+          className="sticky top-2 z-20 marquee-group flex items-center gap-2.5 rounded-xl border border-gold-500/35 bg-midnight-900/92 backdrop-blur-md px-3 py-1.5 shadow-[0_8px_24px_rgba(2,6,23,0.45)] overflow-hidden"
+        >
+          <div className="inline-flex items-center gap-1.5 text-[11px] font-bold text-gold-400 shrink-0 pr-2 border-r border-midnight-800">
+            <Gift className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden sm:inline">Today&apos;s Birthdays</span>
+          </div>
+
+          <div className="flex-1 overflow-hidden">
+            <div className="animate-marquee-rtl whitespace-nowrap text-xs font-medium text-slate-200">
+              {[0, 1].map((dupIdx) => (
+                <div key={dupIdx} className="inline-flex items-center gap-6 pr-10">
+                  {todayBirthdays.map((member) => (
+                    <span key={`${dupIdx}-${member.id || member.fullName}`} className="inline-flex items-center gap-2">
+                      <span className="text-gold-400 font-semibold">Happy Birthday, {member.fullName}</span>
+                      {member.group && <span className="text-slate-400">({member.group})</span>}
+                      <span className="text-slate-600">·</span>
+                    </span>
+                  ))}
+                  <span className="text-slate-300">May God bless your new year of life with joy and grace!</span>
+                  <span className="text-slate-600">·</span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setBirthdayBannerDismissed(true)}
+            className="p-1 rounded-md text-slate-500 hover:text-slate-200 transition shrink-0 cursor-pointer"
+            aria-label="Hide birthday line"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Inline Feedback Strip */}
       {feedback && (
@@ -2082,6 +2163,84 @@ export function NoticeBoard() {
             />
           </div>
         </div>
+      )}
+
+      {/* Floating Daily Verse of the Day Banner (Unified across Dashboard & Notices, stays all day) */}
+      {votdMinimized ? (
+        <button
+          type="button"
+          onClick={() => setVotdMinimized(false)}
+          className="fixed bottom-4 right-4 z-30 inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-gold-500/40 bg-midnight-900/92 backdrop-blur-md text-xs font-semibold text-gold-400 shadow-lg hover:bg-midnight-800 transition cursor-pointer"
+          aria-label="Show Verse of the Day"
+        >
+          <Sparkles className="w-3.5 h-3.5 shrink-0" />
+          <span>Verse of the Day · {dailyVerse.reference}</span>
+        </button>
+      ) : (
+        <aside
+          aria-label="Verse of the Day"
+          className="fixed bottom-4 right-4 z-30 w-[calc(100vw-2rem)] sm:w-[360px] rounded-xl border border-gold-500/35 bg-midnight-900/92 backdrop-blur-md shadow-[0_14px_36px_rgba(2,6,23,0.72)] px-4 py-3 transition-all duration-300"
+        >
+          <div className="flex items-start justify-between gap-2 mb-1.5">
+            <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-gold-400">
+              <Sparkles className="w-3.5 h-3.5 shrink-0" />
+              <span>Verse of the Day</span>
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              <span className="text-[10px] font-semibold text-slate-400 px-1.5 py-0.5 rounded bg-midnight-950/80 border border-midnight-800">
+                {dailyVerse.language}
+              </span>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(`"${dailyVerse.text}" — ${dailyVerse.reference} (${dailyVerse.version})`);
+                    setVotdCopied(true);
+                    setTimeout(() => setVotdCopied(false), 1800);
+                  } catch {
+                    // safe ignore
+                  }
+                }}
+                className="p-1 rounded text-slate-400 hover:text-emerald-400 hover:bg-midnight-800 transition cursor-pointer"
+                title="Copy verse"
+                aria-label="Copy verse"
+              >
+                {votdCopied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => setVotdMinimized(true)}
+                className="p-1 rounded text-slate-400 hover:text-slate-200 hover:bg-midnight-800 transition cursor-pointer"
+                title="Minimize Verse of the Day"
+                aria-label="Minimize Verse of the Day"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          </div>
+
+          <p className="text-xs text-slate-200 leading-relaxed line-clamp-3">
+            &ldquo;{dailyVerse.text}&rdquo;
+          </p>
+
+          <div className="mt-2 flex items-center justify-between gap-2 text-[11px]">
+            <span className="font-semibold text-gold-400 truncate">
+              {dailyVerse.reference} · {dailyVerse.version}
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                navigate(
+                  `/bible-study?book=${encodeURIComponent(dailyVerse.book)}&chapter=${dailyVerse.chapter}`
+                )
+              }
+              className="inline-flex items-center gap-1 text-slate-300 hover:text-gold-400 font-semibold transition shrink-0 cursor-pointer"
+            >
+              <BookOpen className="w-3 h-3" />
+              Read
+            </button>
+          </div>
+        </aside>
       )}
     </div>
   );

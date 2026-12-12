@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { useAuth, type UserRole, type WorkspaceUser } from '@/lib/auth';
+import { updateCachedOfflineAccountMetadata, useAuth, type UserRole, type WorkspaceUser } from '@/lib/auth';
 import {
   Users,
   UserPlus,
@@ -143,7 +143,21 @@ export function UserManagementPanel() {
         return;
       }
       markServerReauthNeeded(false);
-      setUsersList(Array.isArray(data?.users) ? (data.users as WorkspaceUser[]) : []);
+      const serverUsers = Array.isArray(data?.users) ? (data.users as WorkspaceUser[]) : [];
+      setUsersList(serverUsers);
+      if (tenant?.id) {
+        for (const u of serverUsers) {
+          void updateCachedOfflineAccountMetadata(tenant.id, {
+            username: u.username,
+            fullName: u.fullName,
+            role: u.role,
+            profileImage: u.profileImage || '',
+            phone: u.phone || '',
+            email: u.email || '',
+            position: u.position || ''
+          });
+        }
+      }
     } catch (err: any) {
       setFeedback({
         text: navigator.onLine
@@ -154,7 +168,7 @@ export function UserManagementPanel() {
     } finally {
       setLoading(false);
     }
-  }, [buildAuthHeaders, isLocalSandbox, markServerReauthNeeded]);
+  }, [buildAuthHeaders, isLocalSandbox, markServerReauthNeeded, tenant?.id]);
 
   useEffect(() => {
     void fetchUsers();

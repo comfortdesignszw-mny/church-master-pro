@@ -1,7 +1,13 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
-import Dexie, { type Table } from 'dexie';
+import Dexie, { type PromiseExtended, type Table } from 'dexie';
+import {
+  OFFLINE_AUTH_DB_EXPECTED_STORES,
+  consumePendingIndexedDbBackup,
+  ensureCompatibleIndexedDbSchema
+} from '@/lib/idbRepair';
 import {
   switchActiveDatabase,
+  setApplyingRemoteSync,
   setOutboxChangeListener,
   getTenantDatabase,
   migrateLegacyDataIntoActiveDb,
@@ -32,6 +38,7 @@ export interface WorkspaceUser {
   isActive: boolean;
   mustChangePin?: boolean;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface WorkspaceTenant {
@@ -195,6 +202,11 @@ interface OfflineAccountRecord {
   username: string;
   fullName: string;
   role: UserRole;
+  profileImage?: string;
+  phone?: string;
+  email?: string;
+  position?: string;
+  mustChangePin?: boolean;
   pinVerifier: string; // saltHex:hashHex
   updatedAt: string;
 }
@@ -207,10 +219,178 @@ class OfflineAuthDatabase extends Dexie {
     this.version(1).stores({
       offline_accounts: 'key, tenantId, username'
     });
+    this.version(2).stores({
+      offline_accounts: 'key, tenantId, username'
+    });
+
+    this.on('ready', async () => {
+      const backup = consumePendingIndexedDbBackup(this.name);
+      if (!backup || !Array.isArray(backup.offline_accounts) || backup.offline_accounts.length === 0) return;
+      try {
+        const valid = (backup.offline_accounts as OfflineAccountRecord[]).filter(
+          rec => rec && typeof rec.key === 'string' && rec.key.length > 0
+        );
+        if (valid.length > 0) {
+          await this.offline_accounts.bulkPut(valid);
+        }
+      } catch {
+        // safe ignore
+      }
+    });
+  }
+
+  private pendingOpenPromise: PromiseExtended<this> | null = null;
+
+  override open(): PromiseExtended<this> {
+    if (this.isOpen()) {
+      return super.open() as PromiseExtended<this>;
+    }
+    if (this.pendingOpenPromise) {
+      return this.pendingOpenPromise;
+    }
+    const run = async (): Promise<this> => {
+      try {
+        await ensureCompatibleIndexedDbSchema(this.name, OFFLINE_AUTH_DB_EXPECTED_STORES);
+        try {
+          return (await super.open()) as this;
+        } catch (err: unknown) {
+          const errObj = err as { name?: string; message?: string };
+          const msg = String(errObj?.message || err || '');
+          if (errObj?.name === 'UpgradeError' || msg.includes('changing primary key') || msg.includes('UpgradeError')) {
+            await ensureCompatibleIndexedDbSchema(this.name, OFFLINE_AUTH_DB_EXPECTED_STORES, true);
+            this.close({ disableAutoOpen: false });
+            return (await super.open()) as this;
+          }
+          throw err;
+        }
+      } finally {
+        this.pendingOpenPromise = null;
+      }
+    };
+    this.pendingOpenPromise = Dexie.Promise.resolve(run()) as PromiseExtended<this>;
+    return this.pendingOpenPromise;
   }
 }
 
 const offlineAuthDb = new OfflineAuthDatabase();
+
+async function upsertOfflineAccountRecord(
+  tenantObj: WorkspaceTenant,
+  userObj: WorkspaceUser,
+  pinVerifierOverride?: string
+): Promise<void> {
+  const key = `${tenantObj.id}:${userObj.username.toLowerCase()}`;
+  const existing = await offlineAuthDb.offline_accounts.get(key);
+  const pinVerifier = pinVerifierOverride || existing?.pinVerifier || '';
+  if (!pinVerifier) return;
+  await offlineAuthDb.offline_accounts.put({
+    key,
+    tenantId: tenantObj.id,
+    tenantName: tenantObj.name,
+    userId: userObj.id,
+    username: userObj.username.toLowerCase(),
+    fullName: userObj.fullName,
+    role: userObj.role,
+    profileImage: userObj.profileImage ?? existing?.profileImage ?? '',
+    phone: userObj.phone ?? existing?.phone ?? '',
+    email: userObj.email ?? existing?.email ?? '',
+    position: userObj.position ?? existing?.position ?? '',
+    mustChangePin: Boolean(userObj.mustChangePin),
+    pinVerifier,
+    updatedAt: new Date().toISOString()
+  });
+}
+
+export async function updateCachedOfflineAccountMetadata(
+  tenantId: string,
+  userPartial: {
+    username: string;
+    fullName?: string;
+    role?: UserRole;
+    profileImage?: string;
+    phone?: string;
+    email?: string;
+    position?: string;
+  }
+): Promise<void> {
+  try {
+    const key = `${tenantId}:${userPartial.username.toLowerCase()}`;
+    const existing = await offlineAuthDb.offline_accounts.get(key);
+    if (!existing) return;
+    await offlineAuthDb.offline_accounts.put({
+      ...existing,
+      fullName: userPartial.fullName ?? existing.fullName,
+      role: userPartial.role ?? existing.role,
+      profileImage: userPartial.profileImage ?? existing.profileImage,
+      phone: userPartial.phone ?? existing.phone,
+      email: userPartial.email ?? existing.email,
+      position: userPartial.position ?? existing.position,
+      updatedAt: new Date().toISOString()
+    });
+  } catch {
+    // safe ignore
+  }
+}
+
+async function isolateIndexedDbPersonalProfile(tenantId: string, activeUser: WorkspaceUser): Promise<void> {
+  try {
+    const targetDb = getTenantDatabase(tenantId);
+    const activeRoleLabel = getRolePermissions(activeUser.role).roleLabel;
+    const nowIso = new Date().toISOString();
+    setApplyingRemoteSync(true);
+    try {
+      const allPersonal = await targetDb.settings_personal.toArray();
+      let currentUserRowId: number | undefined;
+      let currentUserSyncId = `personal-${activeUser.id}`;
+
+      for (const row of allPersonal) {
+        if (row.userId !== activeUser.id) {
+          if (row.id !== undefined) {
+            await targetDb.settings_personal.delete(row.id);
+          }
+        } else if (currentUserRowId === undefined && row.id !== undefined) {
+          currentUserRowId = row.id;
+          if (row.syncId) currentUserSyncId = row.syncId;
+        }
+      }
+
+      const nextRecord = {
+        syncId: currentUserSyncId,
+        userId: activeUser.id,
+        name: activeUser.fullName || activeUser.username,
+        profileImage: activeUser.profileImage || '',
+        phone: activeUser.phone || '',
+        email: activeUser.email || '',
+        position: activeUser.position || activeRoleLabel,
+        updatedAt: activeUser.updatedAt || nowIso
+      };
+
+      if (currentUserRowId !== undefined) {
+        await targetDb.settings_personal.update(currentUserRowId, nextRecord);
+      } else {
+        await targetDb.settings_personal.put(nextRecord);
+      }
+    } finally {
+      setApplyingRemoteSync(false);
+    }
+  } catch {
+    // safe ignore
+  }
+}
+
+async function clearIndexedDbPersonalProfile(tenantId?: string | null): Promise<void> {
+  try {
+    const targetDb = getTenantDatabase(tenantId);
+    setApplyingRemoteSync(true);
+    try {
+      await targetDb.settings_personal.clear();
+    } finally {
+      setApplyingRemoteSync(false);
+    }
+  } catch {
+    // safe ignore
+  }
+}
 
 const KNOWN_WORKSPACES_KEY = 'cm_known_workspaces';
 const ACTIVE_SESSION_KEY = 'cm_active_session';
@@ -465,6 +645,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 userRef.current = data.user;
                 tenantRef.current = data.tenant;
                 saveStoredSession(data.user, data.tenant);
+                void upsertOfflineAccountRecord(data.tenant, data.user);
+                void isolateIndexedDbPersonalProfile(data.tenant.id, data.user);
                 setTimeout(() => {
                   void syncNow();
                 }, 40);
@@ -614,6 +796,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         tenantRef.current = serverTenant;
         userRef.current = serverUser;
         saveStoredSession(serverUser, serverTenant);
+        void upsertOfflineAccountRecord(serverTenant, serverUser);
+        void isolateIndexedDbPersonalProfile(serverTenant.id, serverUser);
         setKnownWorkspaces(
           saveKnownWorkspace({
             tenantId: serverTenant.id,
@@ -798,19 +982,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const createdUser = data.user as WorkspaceUser;
 
       const pinVerifier = await createOfflinePinVerifier(params.pin);
-      await offlineAuthDb.offline_accounts.put({
-        key: `${createdTenant.id}:${createdUser.username}`,
-        tenantId: createdTenant.id,
-        tenantName: createdTenant.name,
-        userId: createdUser.id,
-        username: createdUser.username,
-        fullName: createdUser.fullName,
-        role: createdUser.role,
-        pinVerifier,
-        updatedAt: new Date().toISOString()
-      });
+      await upsertOfflineAccountRecord(createdTenant, createdUser, pinVerifier);
 
       switchActiveDatabase(createdTenant.id);
+      await isolateIndexedDbPersonalProfile(createdTenant.id, createdUser);
 
       if (params.migrateLegacyData) {
         await migrateLegacyDataIntoActiveDb(createdTenant.id);
@@ -894,19 +1069,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         const loggedUser = data.user as WorkspaceUser;
 
         const pinVerifier = await createOfflinePinVerifier(cleanPin);
-        await offlineAuthDb.offline_accounts.put({
-          key: `${loggedTenant.id}:${loggedUser.username}`,
-          tenantId: loggedTenant.id,
-          tenantName: loggedTenant.name,
-          userId: loggedUser.id,
-          username: loggedUser.username,
-          fullName: loggedUser.fullName,
-          role: loggedUser.role,
-          pinVerifier,
-          updatedAt: new Date().toISOString()
-        });
+        await upsertOfflineAccountRecord(loggedTenant, loggedUser, pinVerifier);
 
         switchActiveDatabase(loggedTenant.id);
+        await isolateIndexedDbPersonalProfile(loggedTenant.id, loggedUser);
         setKnownWorkspaces(
           saveKnownWorkspace({
             tenantId: loggedTenant.id,
@@ -1010,9 +1176,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       fullName: offlineRecord.fullName,
       username: offlineRecord.username,
       role: offlineRecord.role,
+      profileImage: offlineRecord.profileImage || '',
+      phone: offlineRecord.phone || '',
+      email: offlineRecord.email || '',
+      position: offlineRecord.position || '',
+      mustChangePin: Boolean(offlineRecord.mustChangePin),
       isActive: true,
       createdAt: offlineRecord.updatedAt
     };
+
+    await isolateIndexedDbPersonalProfile(offlineRecord.tenantId, offlineUser);
 
     setIsLocalSandbox(false);
     setIsOfflineSession(true);
@@ -1095,8 +1268,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const logout = useCallback(() => {
+    const prevTenantId = tenantRef.current?.id;
     inMemoryBearerToken = null;
     clearStoredSession();
+    void clearIndexedDbPersonalProfile(prevTenantId);
     fetch('/api/auth/logout', {
       method: 'POST',
       credentials: 'include',
@@ -1106,6 +1281,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setTenant(null);
     setIsOfflineSession(false);
     setIsLocalSandbox(false);
+    setNeedsServerReauth(false);
     setIsSessionExpired(false);
     setExpiredSessionMeta(null);
     userRef.current = null;
@@ -1181,17 +1357,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       if (action === 'change' && newPin) {
         const pinVerifier = await createOfflinePinVerifier(newPin);
-        await offlineAuthDb.offline_accounts.put({
-          key: `${activeTenant.id}:${activeUser.username}`,
-          tenantId: activeTenant.id,
-          tenantName: activeTenant.name,
-          userId: updatedUser.id,
-          username: updatedUser.username,
-          fullName: updatedUser.fullName,
-          role: updatedUser.role,
-          pinVerifier,
-          updatedAt: new Date().toISOString()
-        });
+        await upsertOfflineAccountRecord(activeTenant, updatedUser, pinVerifier);
+      } else {
+        await upsertOfflineAccountRecord(activeTenant, updatedUser);
       }
 
       setUser(updatedUser);
@@ -1210,6 +1378,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       userRef.current = next;
       if (tenantRef.current) {
         saveStoredSession(next, tenantRef.current);
+        void upsertOfflineAccountRecord(tenantRef.current, next);
       }
       return next;
     });
