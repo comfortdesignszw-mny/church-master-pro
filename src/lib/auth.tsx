@@ -741,7 +741,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
         if (shouldSyncAfterAuth) {
           setTimeout(() => {
-            void syncNow();
+            void syncNow({ forceFull: true });
           }, 25);
         }
       }

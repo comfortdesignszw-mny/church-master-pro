@@ -145,6 +145,12 @@ export function BibleStudy() {
   const [publishingNotice, setPublishingNotice] = useState<boolean>(false);
   const [copiedShareText, setCopiedShareText] = useState<boolean>(false);
 
+  // Verse Share controls
+  const [shareVerseTarget, setShareVerseTarget] = useState<{ book: string; chapter: number; verse: number; text: string; version: string } | null>(null);
+  const [verseNoticeHeadingDraft, setVerseNoticeHeadingDraft] = useState<string>("");
+  const [publishingVerseNotice, setPublishingVerseNotice] = useState<boolean>(false);
+  const [copiedVerseShareText, setCopiedVerseShareText] = useState<boolean>(false);
+
   // Editor refs
   const editorRef = useRef<HTMLDivElement>(null);
   const noteTitleInputRef = useRef<HTMLInputElement>(null);
@@ -684,6 +690,107 @@ export function BibleStudy() {
       triggerAlert(err?.message || "Could not publish journal note to Notices.", "error");
     } finally {
       setPublishingNotice(false);
+    }
+  };
+
+  const buildVerseSharePayloadText = (target: { book: string; chapter: number; verse: number; text: string; version: string }): string => {
+    const churchName = tenant?.name || "Church Master Pro";
+    const shareUrl = `${window.location.origin}/bible-study?version=${encodeURIComponent(target.version)}&book=${encodeURIComponent(target.book)}&chapter=${target.chapter}&verse=${target.verse}`;
+    return `"${target.text}"\n\n— ${target.book} ${target.chapter}:${target.verse} (${target.version})\n\nRead in App: ${shareUrl}\n\n— Shared from ${churchName}`;
+  };
+
+  const handleShareVerseToNotices = async () => {
+    if (!shareVerseTarget || !user || !tenant) return;
+    if (!permissions.canWriteNotices) {
+      triggerAlert("Only Church Admin, Secretary, or Finance Secretary can publish directly to Church Notices.", "error");
+      return;
+    }
+
+    const heading = verseNoticeHeadingDraft.trim() || `${shareVerseTarget.book} ${shareVerseTarget.chapter}:${shareVerseTarget.verse} (${shareVerseTarget.version})`;
+    const shareUrl = `${window.location.origin}/bible-study?version=${encodeURIComponent(shareVerseTarget.version)}&book=${encodeURIComponent(shareVerseTarget.book)}&chapter=${shareVerseTarget.chapter}&verse=${shareVerseTarget.verse}`;
+    const fullBody = `"${shareVerseTarget.text}"\n\n— ${shareVerseTarget.book} ${shareVerseTarget.chapter}:${shareVerseTarget.verse} (${shareVerseTarget.version})\n\nDeep Link to Verse: ${shareUrl}`.trim();
+
+    setPublishingVerseNotice(true);
+    try {
+      const syncId = crypto.randomUUID();
+      const token = getAuthToken();
+      localStorage.setItem(`cm_notices_seeded_${tenant.id}`, "1");
+
+      if (!isLocalSandbox && navigator.onLine) {
+        const res = await fetchWithRetry("/api/notices", {
+          method: "POST",
+          credentials: "include",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+            ...(token ? { Authorization: `Bearer ${token}` } : {})
+          },
+          body: JSON.stringify({
+            syncId,
+            heading,
+            body: fullBody,
+            bannerImage: "",
+            attachments: [],
+            taggedUsers: []
+          })
+        });
+        const raw = await res.text();
+        let data: { notice?: ChurchNotice; error?: string } | null = null;
+        try {
+          data = raw ? JSON.parse(raw) : null;
+        } catch {
+          data = null;
+        }
+        if (!res.ok || !data?.notice) {
+          throw new Error(data?.error || `Failed to share verse to Notices (HTTP ${res.status})`);
+        }
+        setApplyingRemoteSync(true);
+        try {
+          await db.church_notices.put(data.notice);
+        } finally {
+          setApplyingRemoteSync(false);
+        }
+        broadcastWorkspaceSyncEvent(tenant.id, "notice_created");
+      } else {
+        const now = new Date().toISOString();
+        await db.church_notices.add({
+          syncId,
+          heading,
+          body: fullBody,
+          bannerImage: "",
+          attachments: [],
+          taggedUsers: [],
+          likes: [],
+          authorUserId: user.id,
+          authorName: user.fullName,
+          authorRole: user.role,
+          authorAvatar: user.profileImage || "",
+          createdAt: now,
+          editedAt: null,
+          editedByUserId: null,
+          editedByName: null,
+          editedByRole: null,
+          isAdminEdited: false,
+          updatedAt: now
+        });
+      }
+
+      const preview = fullBody.length > 110 ? `${fullBody.slice(0, 107)}...` : fullBody;
+      void dispatchPushNotification({
+        tenantId: tenant.id,
+        title: `Church Notice: ${heading}`,
+        body: `${user.fullName}: ${preview}`,
+        category: "notice",
+        route: "/notices",
+        tag: `notice-verse-push-${tenant.id}-${syncId}`
+      });
+
+      setShareVerseTarget(null);
+      triggerAlert("Bible verse shared to Church Notices!", "success");
+    } catch (err: any) {
+      triggerAlert(err?.message || "Could not publish verse to Notices.", "error");
+    } finally {
+      setPublishingVerseNotice(false);
     }
   };
 
@@ -1419,6 +1526,25 @@ export function BibleStudy() {
                         <span>Copy Format Clip</span>
                       </button>
 
+                      <button
+                        onClick={() => {
+                          const vText = currentVerses[activeVerseMenu.verse - 1] || "";
+                          setShareVerseTarget({
+                            book: activeVerseMenu.book,
+                            chapter: activeVerseMenu.chapter,
+                            verse: activeVerseMenu.verse,
+                            text: vText,
+                            version: selectedVersionId
+                          });
+                          setVerseNoticeHeadingDraft(`${activeVerseMenu.book} ${activeVerseMenu.chapter}:${activeVerseMenu.verse} (${selectedVersionId})`);
+                          setActiveVerseMenu(null);
+                        }}
+                        className="w-full text-left py-1.5 px-2 hover:bg-midnight-900 rounded text-[11px] font-semibold text-slate-300 hover:text-gold-400 transition flex items-center gap-1.5"
+                      >
+                        <Share2 className="w-3.5 h-3.5 text-gold-400 shrink-0" />
+                        <span>Share Verse</span>
+                      </button>
+
                       {permissions.canWriteBibleStudy && (
                         <button
                           onClick={() => handleSendToNotes(currentVerses[activeVerseMenu.verse - 1])}
@@ -1823,6 +1949,198 @@ export function BibleStudy() {
                         <>
                           <Copy className="w-3.5 h-3.5 text-slate-400" />
                           <span>Copy Formatted Note Text</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Share Bible Verse Modal (Church Notices + External Social Channels with Deep Links) */}
+      {shareVerseTarget && (() => {
+        const verseShareText = buildVerseSharePayloadText(shareVerseTarget);
+        const verseShareUrl = `${window.location.origin}/bible-study?version=${encodeURIComponent(shareVerseTarget.version)}&book=${encodeURIComponent(shareVerseTarget.book)}&chapter=${shareVerseTarget.chapter}&verse=${shareVerseTarget.verse}`;
+        const encodedVerseText = encodeURIComponent(verseShareText);
+        const encodedVerseUrl = encodeURIComponent(verseShareUrl);
+        const encodedVerseTitle = encodeURIComponent(`${shareVerseTarget.book} ${shareVerseTarget.chapter}:${shareVerseTarget.verse} (${shareVerseTarget.version})`);
+
+        return (
+          <div
+            className="fixed inset-0 z-[260] bg-[#020617]/80 backdrop-blur-sm flex items-center justify-center p-4"
+            onClick={() => {
+              if (!publishingVerseNotice) setShareVerseTarget(null);
+            }}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label="Share Bible Verse"
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-lg bg-midnight-900 border border-midnight-700 rounded-2xl shadow-2xl overflow-hidden"
+            >
+              <div className="px-5 py-4 border-b border-midnight-800 flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-display font-bold text-white">Share Bible Verse</h3>
+                  <p className="text-xs text-gold-400 font-mono font-semibold">{shareVerseTarget.book} {shareVerseTarget.chapter}:{shareVerseTarget.verse} ({shareVerseTarget.version})</p>
+                </div>
+                <button
+                  type="button"
+                  disabled={publishingVerseNotice}
+                  onClick={() => setShareVerseTarget(null)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-midnight-800 cursor-pointer"
+                  aria-label="Close share dialog"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-5 max-h-[80vh] overflow-y-auto">
+                {/* Preview */}
+                <div className="p-3.5 rounded-xl bg-midnight-950 border border-midnight-800 text-xs text-slate-300 leading-relaxed italic">
+                  &ldquo;{shareVerseTarget.text}&rdquo;
+                  <span className="block mt-1 font-bold not-italic text-gold-400">— {shareVerseTarget.book} {shareVerseTarget.chapter}:{shareVerseTarget.verse} ({shareVerseTarget.version})</span>
+                </div>
+
+                {/* 1. Share to Church Notices */}
+                <div className="p-4 rounded-xl bg-midnight-950/70 border border-midnight-800 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Megaphone className="w-4 h-4 text-gold-400 shrink-0" />
+                      <h4 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+                        Church Notice Board
+                      </h4>
+                    </div>
+                  </div>
+
+                  {permissions.canWriteNotices ? (
+                    <div className="space-y-2.5">
+                      <input
+                        type="text"
+                        value={verseNoticeHeadingDraft}
+                        onChange={(e) => setVerseNoticeHeadingDraft(e.target.value)}
+                        maxLength={200}
+                        placeholder="Notice heading..."
+                        className="w-full bg-midnight-900 border border-midnight-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-gold-500"
+                      />
+                      <button
+                        type="button"
+                        disabled={publishingVerseNotice}
+                        onClick={() => void handleShareVerseToNotices()}
+                        className="w-full py-2.5 px-4 rounded-lg bg-gold-500 hover:bg-gold-400 text-[#020617] text-xs font-bold inline-flex items-center justify-center gap-2 transition disabled:opacity-50 cursor-pointer"
+                      >
+                        <Megaphone className="w-3.5 h-3.5" />
+                        {publishingVerseNotice ? "Publishing to Notices..." : "Publish Verse to Church Notices"}
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="text-xs text-slate-400 leading-relaxed">
+                      Only Church Admin, Secretary, or Finance Secretary can publish directly to the Notice Board. You can still share this verse via social apps or copy it below.
+                    </p>
+                  )}
+                </div>
+
+                {/* 2. External Social & Messaging Channels */}
+                <div className="space-y-2.5">
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400">
+                    Share Outside App (with Deep Link)
+                  </h4>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {typeof navigator !== "undefined" && typeof navigator.share === "function" && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await navigator.share({
+                              title: `${shareVerseTarget.book} ${shareVerseTarget.chapter}:${shareVerseTarget.verse}`,
+                              text: verseShareText,
+                              url: verseShareUrl
+                            });
+                          } catch {
+                            // User cancelled
+                          }
+                        }}
+                        className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-midnight-950 border border-midnight-800 hover:border-gold-500/50 text-xs font-semibold text-slate-200 transition cursor-pointer"
+                      >
+                        <Share2 className="w-3.5 h-3.5 text-gold-400" />
+                        Device Share
+                      </button>
+                    )}
+
+                    <a
+                      href={`https://wa.me/?text=${encodedVerseText}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-midnight-950 border border-midnight-800 hover:border-emerald-500/50 text-xs font-semibold text-slate-200 transition"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5 text-emerald-400" />
+                      WhatsApp
+                    </a>
+
+                    <a
+                      href={`https://www.facebook.com/sharer/sharer.php?u=${encodedVerseUrl}&quote=${encodedVerseText}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-midnight-950 border border-midnight-800 hover:border-blue-500/50 text-xs font-semibold text-slate-200 transition"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5 text-blue-400" />
+                      Facebook
+                    </a>
+
+                    <a
+                      href={`https://twitter.com/intent/tweet?text=${encodedVerseText}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-midnight-950 border border-midnight-800 hover:border-slate-500 text-xs font-semibold text-slate-200 transition"
+                    >
+                      <Send className="w-3.5 h-3.5 text-slate-300" />
+                      X / Twitter
+                    </a>
+
+                    <a
+                      href={`https://t.me/share/url?url=${encodedVerseUrl}&text=${encodedVerseText}`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-midnight-950 border border-midnight-800 hover:border-sky-500/50 text-xs font-semibold text-slate-200 transition"
+                    >
+                      <Send className="w-3.5 h-3.5 text-sky-400" />
+                      Telegram
+                    </a>
+
+                    <a
+                      href={`mailto:?subject=${encodedVerseTitle}&body=${encodedVerseText}`}
+                      className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-midnight-950 border border-midnight-800 hover:border-amber-500/50 text-xs font-semibold text-slate-200 transition"
+                    >
+                      <Mail className="w-3.5 h-3.5 text-amber-400" />
+                      Email
+                    </a>
+
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(verseShareText);
+                          setCopiedVerseShareText(true);
+                          triggerAlert("Formatted verse copied to clipboard.", "success");
+                          setTimeout(() => setCopiedVerseShareText(false), 2000);
+                        } catch {
+                          triggerAlert("Clipboard access is blocked on this browser.", "error");
+                        }
+                      }}
+                      className="flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-midnight-950 border border-midnight-800 hover:border-gold-500/50 text-xs font-semibold text-slate-200 transition cursor-pointer col-span-2 sm:col-span-3"
+                    >
+                      {copiedVerseShareText ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-emerald-400" />
+                          <span className="text-emerald-400">Copied Verse &amp; Deep Link</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5 text-slate-400" />
+                          <span>Copy Verse Text &amp; Deep Link</span>
                         </>
                       )}
                     </button>
