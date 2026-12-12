@@ -31,6 +31,7 @@ export interface Member {
   email: string;
   address?: string;
   dob?: string;
+  contributionEligible?: boolean;
 }
 
 export interface ChurchEvent {
@@ -59,6 +60,10 @@ export interface Transaction {
   memberId?: number | null;
   eventSyncId?: string | null;
   memberSyncId?: string | null;
+  isFamilyContribution?: boolean;
+  familyLabel?: string;
+  familyMemberIds?: number[];
+  familyMemberSyncIds?: string[];
   date: string;
   notes: string;
 }
@@ -299,6 +304,29 @@ async function enqueueOutboxItem(
           } else {
             payload.eventSyncId = null;
           }
+        }
+
+        if (Array.isArray(payload.familyMemberIds) && payload.familyMemberIds.length > 0) {
+          const resolvedFamilySyncIds: string[] = [];
+          const existingSyncIds = Array.isArray(payload.familyMemberSyncIds)
+            ? payload.familyMemberSyncIds.filter((s): s is string => typeof s === 'string' && s.length > 0)
+            : [];
+          for (const rawId of payload.familyMemberIds) {
+            const numId = Number(rawId);
+            if (!Number.isFinite(numId) || numId <= 0) continue;
+            const m = await dbInstance.members.get(numId);
+            if (m?.syncId && !resolvedFamilySyncIds.includes(m.syncId)) {
+              resolvedFamilySyncIds.push(m.syncId);
+            }
+          }
+          for (const sid of existingSyncIds) {
+            if (!resolvedFamilySyncIds.includes(sid)) {
+              resolvedFamilySyncIds.push(sid);
+            }
+          }
+          payload.familyMemberSyncIds = resolvedFamilySyncIds;
+        } else if (!Array.isArray(payload.familyMemberSyncIds)) {
+          payload.familyMemberSyncIds = [];
         }
       } else if (table === 'reading_progress') {
         if (typeof payload.topicSyncId !== 'string' || !payload.topicSyncId) {
@@ -629,12 +657,18 @@ export async function migrateLegacyDataIntoActiveDb(targetTenantId: string): Pro
   }
 
   for (const tr of transactions) {
+    const remappedFamilyIds = Array.isArray(tr.familyMemberIds)
+      ? tr.familyMemberIds
+          .map(oldMId => memberIdMap.get(oldMId))
+          .filter((newMId): newMId is number => typeof newMId === 'number')
+      : undefined;
     const copy = {
       ...tr,
       syncId: tr.syncId || crypto.randomUUID(),
       updatedAt: new Date().toISOString(),
       memberId: tr.memberId === -1 ? -1 : (tr.memberId ? memberIdMap.get(tr.memberId) ?? null : null),
-      eventId: tr.eventId ? eventIdMap.get(tr.eventId) ?? null : null
+      eventId: tr.eventId ? eventIdMap.get(tr.eventId) ?? null : null,
+      ...(remappedFamilyIds ? { familyMemberIds: remappedFamilyIds } : {})
     };
     delete copy.id;
     await targetDb.transactions.add(copy);

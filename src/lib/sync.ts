@@ -541,6 +541,7 @@ async function executeSingleSyncPass(
           email: String(r.email || ''),
           address: String(r.address || ''),
           dob: String(r.dob || ''),
+          contributionEligible: Boolean(r.contributionEligible),
           updatedAt: String(r.updatedAt || '')
         },
         (r.deletedAt as string | null) || null
@@ -660,6 +661,19 @@ async function executeSingleSyncPass(
         resolvedEventId = ev?.id ?? null;
       }
 
+      const familyMemberSyncIds = Array.isArray(r.familyMemberSyncIds)
+        ? (r.familyMemberSyncIds as unknown[]).map(x => String(x || '').trim()).filter(Boolean)
+        : [];
+      const resolvedFamilyMemberIds: number[] = [];
+      for (const famSyncId of familyMemberSyncIds) {
+        const fm = await activeDb.members.where('syncId').equals(famSyncId).first();
+        if (fm?.id !== undefined && !resolvedFamilyMemberIds.includes(fm.id)) {
+          resolvedFamilyMemberIds.push(fm.id);
+        }
+      }
+      const familyLabel = String(r.familyLabel || '');
+      const isFamilyContribution = familyMemberSyncIds.length > 1 || resolvedFamilyMemberIds.length > 1;
+
       await upsertBySyncId(
         activeDb.transactions,
         syncId,
@@ -672,6 +686,10 @@ async function executeSingleSyncPass(
           memberId: resolvedMemberId,
           eventSyncId,
           memberSyncId,
+          isFamilyContribution,
+          familyLabel,
+          familyMemberIds: resolvedFamilyMemberIds,
+          familyMemberSyncIds,
           date: String(r.date || ''),
           notes: String(r.notes || ''),
           updatedAt: String(r.updatedAt || '')
@@ -680,11 +698,16 @@ async function executeSingleSyncPass(
       );
     }
 
-    // Repair any local transactions whose parent member or event arrived after the transaction
+    // Repair any local transactions whose parent member, family members, or event arrived after the transaction
     const allLocalTx = await activeDb.transactions.toArray();
     for (const tx of allLocalTx) {
       if (tx.id === undefined) continue;
-      let patch: Partial<{ memberId: number | null; eventId: number | null }> | null = null;
+      let patch: Partial<{
+        memberId: number | null;
+        eventId: number | null;
+        familyMemberIds: number[];
+        isFamilyContribution: boolean;
+      }> | null = null;
       if (tx.memberSyncId && tx.memberSyncId !== 'COLLECTIVE' && tx.memberId == null) {
         const m = await activeDb.members.where('syncId').equals(tx.memberSyncId).first();
         if (m?.id !== undefined) patch = { ...(patch || {}), memberId: m.id };
@@ -692,6 +715,23 @@ async function executeSingleSyncPass(
       if (tx.eventSyncId && tx.eventId == null) {
         const ev = await activeDb.events.where('syncId').equals(tx.eventSyncId).first();
         if (ev?.id !== undefined) patch = { ...(patch || {}), eventId: ev.id };
+      }
+      if (Array.isArray(tx.familyMemberSyncIds) && tx.familyMemberSyncIds.length > 0) {
+        const resolvedIds: number[] = [];
+        for (const famSyncId of tx.familyMemberSyncIds) {
+          const fm = await activeDb.members.where('syncId').equals(famSyncId).first();
+          if (fm?.id !== undefined && !resolvedIds.includes(fm.id)) {
+            resolvedIds.push(fm.id);
+          }
+        }
+        const currentIds = Array.isArray(tx.familyMemberIds) ? tx.familyMemberIds : [];
+        if (resolvedIds.length !== currentIds.length || resolvedIds.some((id, idx) => currentIds[idx] !== id)) {
+          patch = {
+            ...(patch || {}),
+            familyMemberIds: resolvedIds,
+            isFamilyContribution: tx.familyMemberSyncIds.length > 1 || resolvedIds.length > 1
+          };
+        }
       }
       if (patch) {
         await activeDb.transactions.update(tx.id, patch);

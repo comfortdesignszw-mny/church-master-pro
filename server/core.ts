@@ -407,6 +407,7 @@ const SCHEMA_STATEMENTS = [
     email TEXT DEFAULT '',
     address TEXT DEFAULT '',
     dob TEXT DEFAULT '',
+    contribution_eligible INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL,
     deleted_at TEXT DEFAULT NULL,
     PRIMARY KEY (tenant_id, sync_id)
@@ -437,6 +438,8 @@ const SCHEMA_STATEMENTS = [
     amount REAL NOT NULL DEFAULT 0,
     event_sync_id TEXT DEFAULT NULL,
     member_sync_id TEXT DEFAULT NULL,
+    family_member_sync_ids_json TEXT DEFAULT '[]',
+    family_label TEXT DEFAULT '',
     date TEXT NOT NULL,
     notes TEXT DEFAULT '',
     updated_at TEXT NOT NULL,
@@ -601,7 +604,10 @@ const SCHEMA_MIGRATIONS = [
   `ALTER TABLE users ADD COLUMN position TEXT DEFAULT ''`,
   `ALTER TABLE users ADD COLUMN must_change_pin INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE users ADD COLUMN pin_updated_at TEXT DEFAULT NULL`,
-  `ALTER TABLE bible_versions ADD COLUMN chunk_count INTEGER NOT NULL DEFAULT 0`
+  `ALTER TABLE bible_versions ADD COLUMN chunk_count INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE members ADD COLUMN contribution_eligible INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE transactions ADD COLUMN family_member_sync_ids_json TEXT DEFAULT '[]'`,
+  `ALTER TABLE transactions ADD COLUMN family_label TEXT DEFAULT ''`
 ];
 
 let schemaInitialized = false;
@@ -1893,7 +1899,12 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
 
         if (!syncId || syncId.length > 128) continue;
 
-        if (!canMutateTable(role, table)) {
+        const isFinanceYouthEligibilityUpdate =
+          role === 'finance_secretary' &&
+          table === 'members' &&
+          op === 'upsert';
+
+        if (!canMutateTable(role, table) && !isFinanceYouthEligibilityUpdate) {
           rejected.push({
             syncId,
             table,
@@ -1997,12 +2008,36 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
 
         // Upsert (INSERT OR REPLACE parameterized strictly per table)
         switch (table) {
-          case 'members':
+          case 'members': {
+            if (role === 'finance_secretary') {
+              const existingMember = await ctx.db
+                .prepare('SELECT member_group FROM members WHERE tenant_id = ? AND sync_id = ? AND deleted_at IS NULL')
+                .bind(tenantId, syncId)
+                .first<{ member_group?: string }>();
+              if (!existingMember) {
+                rejected.push({ syncId, table, reason: 'Finance Secretary cannot create new member records.' });
+                break;
+              }
+              if (String(existingMember.member_group || '') !== 'Youth') {
+                rejected.push({ syncId, table, reason: 'Finance Secretary may only update contribution eligibility for Youth members.' });
+                break;
+              }
+              await ctx.db
+                .prepare(
+                  `UPDATE members
+                   SET contribution_eligible = ?, updated_at = ?
+                   WHERE tenant_id = ? AND sync_id = ? AND member_group = 'Youth' AND deleted_at IS NULL`
+                )
+                .bind(payload.contributionEligible ? 1 : 0, updatedAt, tenantId, syncId)
+                .run();
+              applied.push(syncId);
+              break;
+            }
             await ctx.db
               .prepare(
                 `INSERT OR REPLACE INTO members
-                 (sync_id, tenant_id, full_name, position, gender, member_group, phone, email, address, dob, updated_at, deleted_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+                 (sync_id, tenant_id, full_name, position, gender, member_group, phone, email, address, dob, contribution_eligible, updated_at, deleted_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
               )
               .bind(
                 syncId,
@@ -2015,11 +2050,13 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
                 String(payload.email || ''),
                 String(payload.address || ''),
                 String(payload.dob || ''),
+                payload.contributionEligible ? 1 : 0,
                 updatedAt
               )
               .run();
             applied.push(syncId);
             break;
+          }
 
           case 'events':
             await ctx.db
@@ -2046,12 +2083,20 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
             applied.push(syncId);
             break;
 
-          case 'transactions':
+          case 'transactions': {
+            const sanitizedFamilySyncIds = Array.isArray(payload.familyMemberSyncIds)
+              ? Array.from(new Set(
+                  payload.familyMemberSyncIds
+                    .map(id => String(id || '').trim())
+                    .filter(id => id.length > 0 && id.length <= 128)
+                ))
+              : [];
+            const sanitizedFamilyLabel = String(payload.familyLabel || '').trim().slice(0, 120);
             await ctx.db
               .prepare(
                 `INSERT OR REPLACE INTO transactions
-                 (sync_id, tenant_id, type, category, amount, event_sync_id, member_sync_id, date, notes, updated_at, deleted_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+                 (sync_id, tenant_id, type, category, amount, event_sync_id, member_sync_id, family_member_sync_ids_json, family_label, date, notes, updated_at, deleted_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
               )
               .bind(
                 syncId,
@@ -2061,6 +2106,8 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
                 Number(payload.amount || 0),
                 payload.eventSyncId ? String(payload.eventSyncId) : null,
                 payload.memberSyncId ? String(payload.memberSyncId) : null,
+                JSON.stringify(sanitizedFamilySyncIds),
+                sanitizedFamilyLabel,
                 String(payload.date || new Date().toISOString().split('T')[0]),
                 String(payload.notes || ''),
                 updatedAt
@@ -2068,6 +2115,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
               .run();
             applied.push(syncId);
             break;
+          }
 
           case 'settings_church': {
             // Canonicalize to a single settings_church row per tenant
@@ -2723,6 +2771,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
             email: String(r.email || ''),
             address: String(r.address || ''),
             dob: String(r.dob || ''),
+            contributionEligible: Number(r.contribution_eligible) === 1,
             updatedAt: String(r.updated_at),
             deletedAt: r.deleted_at ? String(r.deleted_at) : null
           })),
@@ -2740,18 +2789,24 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
             updatedAt: String(r.updated_at),
             deletedAt: r.deleted_at ? String(r.deleted_at) : null
           })),
-          transactions: transactionRows.map(r => ({
-            syncId: String(r.sync_id),
-            type: r.type === 'expense' ? 'expense' : 'income',
-            category: String(r.category || ''),
-            amount: Number(r.amount || 0),
-            eventSyncId: r.event_sync_id ? String(r.event_sync_id) : null,
-            memberSyncId: r.member_sync_id ? String(r.member_sync_id) : null,
-            date: String(r.date || ''),
-            notes: String(r.notes || ''),
-            updatedAt: String(r.updated_at),
-            deletedAt: r.deleted_at ? String(r.deleted_at) : null
-          })),
+          transactions: transactionRows.map(r => {
+            const familyMemberSyncIds = safeParseJson<string[]>(r.family_member_sync_ids_json, [])
+              .filter(x => typeof x === 'string' && x.length > 0);
+            return {
+              syncId: String(r.sync_id),
+              type: r.type === 'expense' ? 'expense' : 'income',
+              category: String(r.category || ''),
+              amount: Number(r.amount || 0),
+              eventSyncId: r.event_sync_id ? String(r.event_sync_id) : null,
+              memberSyncId: r.member_sync_id ? String(r.member_sync_id) : null,
+              familyMemberSyncIds,
+              familyLabel: String(r.family_label || ''),
+              date: String(r.date || ''),
+              notes: String(r.notes || ''),
+              updatedAt: String(r.updated_at),
+              deletedAt: r.deleted_at ? String(r.deleted_at) : null
+            };
+          }),
           bible_interactions: interactionRows.map(r => ({
             syncId: String(r.sync_id),
             version: String(r.version || ''),

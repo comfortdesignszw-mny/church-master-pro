@@ -1,11 +1,14 @@
 import React, { useState, useEffect, useMemo } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db, type Member } from "@/db";
-import { Download, Plus, FileSpreadsheet, Edit2, Trash2, Share2, CheckCircle2, Search, Upload, Contact, Lock, History } from "lucide-react";
+import { Download, Plus, FileSpreadsheet, Edit2, Trash2, Share2, CheckCircle2, Search, Upload, Contact, Lock, History, Users } from "lucide-react";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
 import { Link, useSearchParams } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
+
+const isMemberAnalysisEligible = (m: Member): boolean =>
+  m.group === 'Adult' || (m.group === 'Youth' && Boolean(m.contributionEligible));
 
 const parseLocalDate = (dateStr?: string): Date | null => {
   if (!dateStr) return null;
@@ -64,6 +67,8 @@ export function Members() {
     notes: ""
   });
   const [editingTargetCol, setEditingTargetCol] = useState<{ eventId: number; name: string; target: string } | null>(null);
+  const [showYouthSelectorModal, setShowYouthSelectorModal] = useState(false);
+  const [youthSearch, setYouthSearch] = useState("");
 
   useEffect(() => {
     if (searchParams.get('add') === 'true') {
@@ -276,6 +281,10 @@ export function Members() {
       showToast("Please select a member and enter a valid positive contribution amount.");
       return;
     }
+    if (!isMemberAnalysisEligible(memberObj)) {
+      showToast("Only Adult members and approved Youth contributors can record here.");
+      return;
+    }
 
     const matchedEvent = contribForm.eventId
       ? activeEvents.find(ev => String(ev.id) === contribForm.eventId)
@@ -328,6 +337,39 @@ export function Members() {
     }
   };
 
+  const handleToggleYouthEligibility = async (member: Member) => {
+    if (!permissions.canWriteMemberAnalysis || !member.id || member.group !== 'Youth') return;
+    const nextVal = !Boolean(member.contributionEligible);
+    try {
+      await db.members.update(member.id, { contributionEligible: nextVal });
+      showToast(
+        nextVal
+          ? `${member.fullName} (Youth) enabled for Member Contribution Analysis.`
+          : `${member.fullName} removed from Member Contribution Analysis.`
+      );
+    } catch (err) {
+      console.error(err);
+      showToast("Failed to update Youth contributor permission.");
+    }
+  };
+
+  const youthMembers = useMemo(
+    () => membersData.filter(m => m.group === 'Youth').sort((a, b) => a.fullName.localeCompare(b.fullName)),
+    [membersData]
+  );
+  const approvedYouthCount = useMemo(
+    () => youthMembers.filter(m => Boolean(m.contributionEligible)).length,
+    [youthMembers]
+  );
+  const eligibleAnalysisMembersAll = useMemo(
+    () => membersData.filter(isMemberAnalysisEligible),
+    [membersData]
+  );
+  const eligibleAnalysisMembers = useMemo(
+    () => members.filter(isMemberAnalysisEligible),
+    [members]
+  );
+
   // --- Dynamic Contribution Categories for matrix ---
   // Include only active/upcoming events (passed events are archived in Accounts -> Transaction History)
   // plus non-event general income categories (e.g. Tithes, Sunday Collections, Building Fund).
@@ -337,7 +379,9 @@ export function Members() {
   );
   const passedEventsCount = events.length - activeEvents.length;
 
-  const memberIncomes = transactions.filter(t => t.type === 'income' && t.memberId != null);
+  const memberIncomes = transactions.filter(
+    t => t.type === 'income' && (t.memberId != null || (Array.isArray(t.familyMemberIds) && t.familyMemberIds.length > 0))
+  );
   const uniqueGeneralCategories = Array.from(
     new Set(memberIncomes.filter(t => t.eventId == null).map(t => t.category))
   );
@@ -365,6 +409,30 @@ export function Members() {
       });
     }
   });
+
+  const doesTransactionMatchCol = (t: typeof transactions[number], col: { name: string; eventId?: number | null }) =>
+    t.type === 'income' && (
+      (col.eventId != null && t.eventId === col.eventId) ||
+      (col.eventId == null && t.category === col.name) ||
+      (col.eventId != null && t.category === `${col.name} Contribution`)
+    );
+
+  const getMemberColContribution = (memberId: number | undefined, col: { name: string; eventId?: number | null }) => {
+    if (!memberId) return { amount: 0, includesFamily: false };
+    let amount = 0;
+    let includesFamily = false;
+    for (const t of transactions) {
+      if (!doesTransactionMatchCol(t, col)) continue;
+      if (t.memberId === memberId) {
+        amount += Number(t.amount) || 0;
+      } else if (Array.isArray(t.familyMemberIds) && t.familyMemberIds.includes(memberId)) {
+        const count = t.familyMemberIds.length || 1;
+        amount += (Number(t.amount) || 0) / count;
+        includesFamily = true;
+      }
+    }
+    return { amount, includesFamily };
+  };
 
   const generatePDF = () => {
     const doc = new jsPDF();
@@ -481,31 +549,22 @@ export function Members() {
     doc.text("Financial Contribution matrix", 14, 45);
 
     // Build headers
-    const headers = ['Member Name', 'Role', ...analysisColumns.map(col => col.name), 'Total Given'];
+    const headers = ['Member Name', 'Group / Role', ...analysisColumns.map(col => col.name), 'Total Given'];
     
-    // Build body
-    const body: string[][] = members.map(member => {
+    // Build body (Adults + authorized Youth contributors only)
+    const body: string[][] = eligibleAnalysisMembers.map(member => {
       let totalMemGiven = 0;
       const colContributions = analysisColumns.map(col => {
-        const match = transactions.filter(t => 
-          t.type === 'income' && 
-          t.memberId === member.id && 
-          (
-            (col.eventId != null && t.eventId === col.eventId) || 
-            (col.eventId == null && t.category === col.name) ||
-            (col.eventId != null && t.category === `${col.name} Contribution`)
-          )
-        );
-        const amt = match.reduce((sum, t) => sum + t.amount, 0);
+        const { amount: amt, includesFamily } = getMemberColContribution(member.id, col);
         totalMemGiven += amt;
-        return amt > 0 ? `$${amt.toLocaleString()}` : '—';
+        return amt > 0 ? `$${amt.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}${includesFamily ? ' (Family)' : ''}` : '—';
       });
 
       return [
         member.fullName,
-        member.position || 'Member',
+        `${member.group}${member.position ? ` • ${member.position}` : ''}`,
         ...colContributions,
-        `$${totalMemGiven.toLocaleString()}`
+        `$${totalMemGiven.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
       ];
     });
 
@@ -536,33 +595,24 @@ export function Members() {
     }
     
     // Headers list
-    const headers = ['Member Name', 'Position/Role', ...analysisColumns.map(col => col.name), 'Total Given'];
+    const headers = ['Member Name', 'Group', 'Position/Role', ...analysisColumns.map(col => col.name), 'Total Given'];
     csvContent += headers.map(h => `"${h.replace(/"/g, '""')}"`).join(",") + "\n";
     
-    members.forEach(member => {
+    eligibleAnalysisMembers.forEach(member => {
       let totalMemGiven = 0;
       const values = [
         member.fullName,
+        member.group,
         member.position || 'Member'
       ];
       
       analysisColumns.forEach(col => {
-        // Collect contributions
-        const match = transactions.filter(t => 
-          t.type === 'income' && 
-          t.memberId === member.id && 
-          (
-            (col.eventId != null && t.eventId === col.eventId) || 
-            (col.eventId == null && t.category === col.name) ||
-            (col.eventId != null && t.category === `${col.name} Contribution`)
-          )
-        );
-        const amt = match.reduce((sum, t) => sum + t.amount, 0);
+        const { amount: amt } = getMemberColContribution(member.id, col);
         totalMemGiven += amt;
-        values.push(amt > 0 ? String(amt) : "0");
+        values.push(amt > 0 ? amt.toFixed(2) : "0");
       });
       
-      values.push(String(totalMemGiven));
+      values.push(totalMemGiven.toFixed(2));
       csvContent += values.map(v => `"${v.replace(/"/g, '""')}"`).join(",") + "\n";
     });
     
@@ -834,7 +884,7 @@ export function Members() {
               ) : null}
             </div>
             <p className="text-[10px] md:text-xs text-slate-400 mt-1">
-              Matrix tracker for active &amp; upcoming events and church categories.
+              Adult members &amp; selected Youth contributors ({eligibleAnalysisMembers.length} active · Sunday School excluded).
             </p>
             {passedEventsCount > 0 && (
               <Link
@@ -849,38 +899,54 @@ export function Members() {
             )}
           </div>
           <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
-            {permissions.canWriteMemberAnalysis && permissions.canWriteAccounting && membersData.length > 0 && (
+            {permissions.canWriteMemberAnalysis && (
+              <button
+                type="button"
+                onClick={() => {
+                  setYouthSearch("");
+                  setShowYouthSelectorModal(true);
+                }}
+                className="flex-1 md:flex-none justify-center inline-flex items-center gap-1.5 bg-midnight-950 hover:bg-slate-800 border border-gold-500/35 hover:border-gold-400 text-gold-300 px-3 py-2 md:py-1.5 rounded-md text-xs font-semibold transition shadow-sm whitespace-nowrap cursor-pointer"
+                title="Select Youth members authorized to contribute"
+              >
+                <Users className="w-3.5 h-3.5 text-gold-400 shrink-0" />
+                <span>Youth Contributors ({approvedYouthCount})</span>
+              </button>
+            )}
+            {permissions.canWriteMemberAnalysis && permissions.canWriteAccounting && eligibleAnalysisMembersAll.length > 0 && (
               <button
                 type="button"
                 onClick={() => {
                   setContribForm(prev => ({
                     ...prev,
-                    memberId: prev.memberId || String(membersData[0]?.id || ""),
+                    memberId: eligibleAnalysisMembersAll.some(m => String(m.id) === prev.memberId)
+                      ? prev.memberId
+                      : String(eligibleAnalysisMembersAll[0]?.id || ""),
                     eventId: activeEvents[0]?.id ? String(activeEvents[0].id) : ""
                   }));
                   setShowContributionModal(true);
                 }}
-                className="flex-1 md:flex-none justify-center inline-flex items-center gap-1.5 bg-gold-500 hover:bg-gold-600 text-midnight-950 px-3 py-2 md:py-1.5 rounded-md text-xs font-bold transition shadow-sm cursor-pointer"
+                className="flex-1 md:flex-none justify-center inline-flex items-center gap-1.5 bg-gold-500 hover:bg-gold-600 text-midnight-950 px-3 py-2 md:py-1.5 rounded-md text-xs font-bold transition shadow-sm whitespace-nowrap cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">Record Contribution</span>
+                <span>Record Contribution</span>
               </button>
             )}
             <button 
-              disabled={members.length === 0}
+              disabled={eligibleAnalysisMembers.length === 0}
               onClick={generateAnalysisPDF}
-              className="flex-1 md:flex-none justify-center inline-flex items-center gap-1.5 bg-midnight-950 hover:bg-slate-800 border border-midnight-800 hover:border-midnight-700 text-slate-300 px-3 py-2 md:py-1.5 rounded-md text-xs font-semibold transition disabled:opacity-50 shadow-sm"
+              className="flex-1 md:flex-none justify-center inline-flex items-center gap-1.5 bg-midnight-950 hover:bg-slate-800 border border-midnight-800 hover:border-midnight-700 text-slate-300 px-3 py-2 md:py-1.5 rounded-md text-xs font-semibold transition disabled:opacity-50 shadow-sm whitespace-nowrap"
             >
               <Download className="w-3.5 h-3.5 text-blue-400 shrink-0" />
-              <span className="truncate">Download PDF</span>
+              <span>Download PDF</span>
             </button>
             <button 
-              disabled={members.length === 0}
+              disabled={eligibleAnalysisMembers.length === 0}
               onClick={generateAnalysisCSV}
-              className="flex-1 md:flex-none justify-center inline-flex items-center gap-1.5 bg-midnight-950 hover:bg-slate-800 border border-midnight-800 hover:border-midnight-700 text-slate-300 px-3 py-2 md:py-1.5 rounded-md text-xs font-semibold transition disabled:opacity-50 shadow-sm"
+              className="flex-1 md:flex-none justify-center inline-flex items-center gap-1.5 bg-midnight-950 hover:bg-slate-800 border border-midnight-800 hover:border-midnight-700 text-slate-300 px-3 py-2 md:py-1.5 rounded-md text-xs font-semibold transition disabled:opacity-50 shadow-sm whitespace-nowrap"
             >
               <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-              <span className="truncate">Download CSV</span>
+              <span>Download CSV</span>
             </button>
           </div>
         </div>
@@ -925,9 +991,9 @@ export function Members() {
                 </Link>
               )}
             </div>
-          ) : members.length === 0 ? (
+          ) : eligibleAnalysisMembers.length === 0 ? (
             <div className="px-4 md:px-6 py-8 md:py-10 text-center text-slate-500 text-xs md:text-sm font-semibold">
-              No registered members found. Create members first to view matrix.
+              No Adult members or approved Youth contributors match the current list.
             </div>
           ) : (
             <table className="w-full text-left text-[10px] md:text-sm whitespace-nowrap min-w-max">
@@ -965,34 +1031,33 @@ export function Members() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-midnight-800 text-slate-300">
-                {members.map(member => {
+                {eligibleAnalysisMembers.map(member => {
                   let totalMemberDonations = 0;
                   return (
                     <tr key={member.id} className="hover:bg-midnight-850 transition">
-                      <td className="px-3 py-2 md:px-6 md:py-4 font-bold text-slate-200 sticky left-0 bg-midnight-900 border-r border-midnight-800/40 z-10 whitespace-nowrap max-w-[120px] md:max-w-none overflow-hidden truncate shadow-[4px_0_10px_rgba(0,0,0,0.1)]">
+                      <td className="px-3 py-2 md:px-6 md:py-4 font-bold text-slate-200 sticky left-0 bg-midnight-900 border-r border-midnight-800/40 z-10 whitespace-nowrap max-w-[140px] md:max-w-none overflow-hidden truncate shadow-[4px_0_10px_rgba(0,0,0,0.1)]">
                         <span className="block truncate">{member.fullName}</span>
-                        <span className="block text-[8px] md:text-[10px] text-slate-500 font-normal truncate">{member.position || 'Member'}</span>
+                        <span className="block text-[8px] md:text-[10px] text-slate-500 font-normal truncate">
+                          {member.group === 'Youth'
+                            ? `${member.position || 'Member'} · Youth Contributor`
+                            : `${member.position || 'Member'} · Adult`}
+                        </span>
                       </td>
                       {analysisColumns.map(col => {
-                        // Gather contributions made by this member under event ID or matched name/category
-                        const match = transactions.filter(t => 
-                          t.type === 'income' && 
-                          t.memberId === member.id && 
-                          (
-                            (col.eventId != null && t.eventId === col.eventId) || 
-                            (col.eventId == null && t.category === col.name) ||
-                            (col.eventId != null && t.category === `${col.name} Contribution`)
-                          )
-                        );
-                        const totalContributionForEvent = match.reduce((sum, t) => sum + t.amount, 0);
+                        const { amount: totalContributionForEvent, includesFamily } = getMemberColContribution(member.id, col);
                         totalMemberDonations += totalContributionForEvent;
 
                         return (
                           <td key={col.key} className="px-3 py-2 md:px-6 md:py-4 text-center tabular-nums">
                             {totalContributionForEvent > 0 ? (
-                              <span className="inline-flex items-center px-1.5 md:px-2.5 py-0.5 rounded-full text-[9px] md:text-xs font-bold bg-emerald-950/70 text-emerald-400 border border-emerald-500/20 shadow-sm">
-                                ${totalContributionForEvent.toLocaleString(undefined, {minimumFractionDigits: 2})}
-                              </span>
+                              <div className="inline-flex flex-col items-center">
+                                <span className="inline-flex items-center px-1.5 md:px-2.5 py-0.5 rounded-full text-[9px] md:text-xs font-bold bg-emerald-950/70 text-emerald-400 border border-emerald-500/20 shadow-sm">
+                                  ${totalContributionForEvent.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}
+                                </span>
+                                {includesFamily && (
+                                  <span className="text-[8px] text-gold-400 font-semibold mt-0.5">incl. Per Family</span>
+                                )}
+                              </div>
                             ) : (
                               <span className="text-slate-600 font-mono text-[9px] md:text-xs">—</span>
                             )}
@@ -1000,7 +1065,7 @@ export function Members() {
                         );
                       })}
                       <td className="px-3 py-2 md:px-6 md:py-4 text-right font-black text-gold-400 tabular-nums sticky right-0 bg-midnight-900 border-l border-midnight-800/40 z-10 shadow-[-4px_0_10px_rgba(0,0,0,0.1)]">
-                        ${totalMemberDonations.toLocaleString(undefined, {minimumFractionDigits: 2})}
+                        ${totalMemberDonations.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}
                       </td>
                     </tr>
                   );
@@ -1012,24 +1077,26 @@ export function Members() {
                     Total per Event
                   </td>
                   {analysisColumns.map(col => {
-                    const colTotal = members.reduce((sum, member) => {
-                      const match = transactions.filter(t => 
-                        t.type === 'income' && 
-                        t.memberId === member.id && 
-                        (
-                          (col.eventId != null && t.eventId === col.eventId) || 
-                          (col.eventId == null && t.category === col.name) ||
-                          (col.eventId != null && t.category === `${col.name} Contribution`)
-                        )
-                      );
-                      return sum + match.reduce((s, t) => s + t.amount, 0);
-                    }, 0);
+                    const eligibleIds = new Set(eligibleAnalysisMembers.map(m => m.id).filter((id): id is number => typeof id === 'number'));
+                    const seenTxKeys = new Set<string | number>();
+                    let colTotal = 0;
+                    for (const t of transactions) {
+                      if (!doesTransactionMatchCol(t, col)) continue;
+                      const txKey = t.id ?? t.syncId ?? `${t.date}-${t.amount}-${t.category}`;
+                      if (seenTxKeys.has(txKey)) continue;
+                      const matchesDirect = t.memberId != null && eligibleIds.has(t.memberId);
+                      const matchesFamily = Array.isArray(t.familyMemberIds) && t.familyMemberIds.some(fid => eligibleIds.has(fid));
+                      if (matchesDirect || matchesFamily) {
+                        seenTxKeys.add(txKey);
+                        colTotal += Number(t.amount) || 0;
+                      }
+                    }
 
                     return (
                       <td key={col.key} className="px-3 py-2 md:px-6 md:py-4 text-center tabular-nums">
                         {colTotal > 0 ? (
                           <span className="font-bold text-emerald-400 whitespace-nowrap text-[10px] md:text-sm">
-                            ${colTotal.toLocaleString(undefined, {minimumFractionDigits: 2})}
+                            ${colTotal.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}
                           </span>
                         ) : (
                           <span className="font-bold text-slate-500 text-[9px] md:text-xs">$0.00</span>
@@ -1061,16 +1128,18 @@ export function Members() {
             </div>
             <form onSubmit={handleSaveAnalysisContribution} className="p-5 space-y-3.5">
               <div>
-                <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">Member *</label>
+                <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">Contributor (Adults &amp; Approved Youth) *</label>
                 <select
                   required
                   value={contribForm.memberId}
                   onChange={(e) => setContribForm({ ...contribForm, memberId: e.target.value })}
                   className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2 text-xs text-slate-100 focus:outline-none focus:ring-1 focus:ring-gold-500"
                 >
-                  <option value="">-- Select Member --</option>
-                  {membersData.map(m => (
-                    <option key={m.id} value={String(m.id)}>{m.fullName} ({m.position || 'Member'})</option>
+                  <option value="">-- Select Eligible Member --</option>
+                  {eligibleAnalysisMembersAll.map(m => (
+                    <option key={m.id} value={String(m.id)}>
+                      {m.fullName} ({m.group} · {m.position || 'Member'})
+                    </option>
                   ))}
                 </select>
               </div>
@@ -1151,6 +1220,93 @@ export function Members() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+      {/* Select Youth Contributors Modal (Admin, Secretary & Finance Secretary) */}
+      {showYouthSelectorModal && permissions.canWriteMemberAnalysis && (
+        <div className="fixed inset-0 z-[320] bg-midnight-950/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-lg bg-midnight-900 border border-midnight-700 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
+            <div className="px-5 py-4 border-b border-midnight-800 bg-midnight-950/80 flex items-center justify-between">
+              <div>
+                <h4 className="text-sm font-bold text-white">Authorize Youth Contributors</h4>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  Adults are included automatically; Sunday School is excluded. Select Youth members allowed in Contribution Analysis.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowYouthSelectorModal(false)}
+                className="text-xs font-semibold text-slate-400 hover:text-white px-2 py-1 cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
+            <div className="p-4 border-b border-midnight-800 bg-midnight-950/30">
+              <div className="flex items-center gap-2 bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2">
+                <Search className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                <input
+                  type="text"
+                  value={youthSearch}
+                  onChange={(e) => setYouthSearch(e.target.value)}
+                  placeholder="Search Youth members..."
+                  className="bg-transparent border-none outline-none text-xs text-slate-100 w-full placeholder:text-slate-500"
+                />
+              </div>
+            </div>
+            <div className="overflow-y-auto p-4 space-y-2 flex-1">
+              {youthMembers.length === 0 ? (
+                <p className="text-xs text-slate-500 text-center py-8">
+                  No members currently assigned to the Youth group.
+                </p>
+              ) : (
+                youthMembers
+                  .filter(ym => !youthSearch.trim() || ym.fullName.toLowerCase().includes(youthSearch.toLowerCase()))
+                  .map(ym => {
+                    const isChecked = Boolean(ym.contributionEligible);
+                    return (
+                      <label
+                        key={ym.id}
+                        className={`flex items-center justify-between gap-3 p-3 rounded-xl border transition cursor-pointer ${
+                          isChecked
+                            ? 'bg-emerald-950/35 border-emerald-500/40 text-white'
+                            : 'bg-midnight-950/60 border-midnight-800 text-slate-300 hover:border-midnight-700'
+                        }`}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => void handleToggleYouthEligibility(ym)}
+                            className="w-4 h-4 accent-gold-500 rounded cursor-pointer shrink-0"
+                          />
+                          <div className="min-w-0">
+                            <p className="text-xs font-bold truncate">{ym.fullName}</p>
+                            <p className="text-[10px] text-slate-400 truncate">
+                              {ym.position || 'Member'} · Youth
+                            </p>
+                          </div>
+                        </div>
+                        <span className={`text-[10px] font-bold whitespace-nowrap ${isChecked ? 'text-emerald-400' : 'text-slate-500'}`}>
+                          {isChecked ? 'Included' : 'Excluded'}
+                        </span>
+                      </label>
+                    );
+                  })
+              )}
+            </div>
+            <div className="px-5 py-3 border-t border-midnight-800 bg-midnight-950/60 flex items-center justify-between">
+              <span className="text-[11px] text-slate-400">
+                {approvedYouthCount} of {youthMembers.length} Youth selected
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowYouthSelectorModal(false)}
+                className="px-4 py-1.5 bg-gold-500 hover:bg-gold-600 text-midnight-950 rounded-lg text-xs font-bold cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
           </div>
         </div>
       )}
