@@ -24,7 +24,7 @@ import {
   type SyncStatusState
 } from '@/lib/sync';
 
-export type UserRole = 'admin' | 'secretary' | 'finance_secretary' | 'accountant' | 'standard';
+export type UserRole = 'admin' | 'secretary' | 'finance_secretary' | 'accountant' | 'welfare_officer' | 'standard';
 
 export interface WorkspaceUser {
   id: string;
@@ -117,6 +117,9 @@ export function getAllowedSyncTablesForRole(role: UserRole): SyncTableName[] {
   if (role === 'accountant') {
     return ['settings_personal', 'transactions', 'bible_versions', 'notice_replies'];
   }
+  if (role === 'welfare_officer') {
+    return ['settings_personal', 'members', 'transactions', 'bible_versions', 'church_notices', 'notice_replies'];
+  }
   return ['settings_personal', 'bible_versions', 'notice_replies'];
 }
 
@@ -177,6 +180,20 @@ export function getRolePermissions(role: UserRole): RolePermissions {
         canWipeDatabase: false,
         canRestoreBackup: false,
         roleLabel: 'Treasurer'
+      };
+    case 'welfare_officer':
+      return {
+        canManageUsers: false,
+        canManageChurchProfile: false,
+        canWriteMembers: false,
+        canWriteMemberAnalysis: true,
+        canWriteEvents: false,
+        canWriteAccounting: true,
+        canWriteBibleStudy: false,
+        canWriteNotices: true,
+        canWipeDatabase: false,
+        canRestoreBackup: false,
+        roleLabel: 'Welfare Officer'
       };
     case 'standard':
     default:

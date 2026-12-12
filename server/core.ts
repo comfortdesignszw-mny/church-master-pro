@@ -1,7 +1,7 @@
 // Runtime-agnostic multi-tenant Cloudflare D1 / SQLite API engine
 // Compatible with both Cloudflare Pages Functions / Workers (env.DB) and Node.js Express (node:sqlite / D1 REST API)
 
-export type UserRole = 'admin' | 'secretary' | 'finance_secretary' | 'accountant' | 'standard';
+export type UserRole = 'admin' | 'secretary' | 'finance_secretary' | 'accountant' | 'welfare_officer' | 'standard';
 
 export type SyncTableName =
   | 'members'
@@ -44,7 +44,7 @@ export interface AuthSessionClaims {
   exp: number;
 }
 
-const VALID_ROLES: ReadonlySet<string> = new Set(['admin', 'secretary', 'finance_secretary', 'accountant', 'standard']);
+const VALID_ROLES: ReadonlySet<string> = new Set(['admin', 'secretary', 'finance_secretary', 'accountant', 'welfare_officer', 'standard']);
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days persistent sliding session
 const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1000;
 const SESSION_RENEW_THRESHOLD_MS = 1000 * 60 * 60 * 24 * 25; // Renew rolling token/cookie when < 25 days left
@@ -231,7 +231,7 @@ async function verifySessionToken(token: string, secret: string): Promise<AuthSe
 }
 
 export function canWriteNotices(role: UserRole): boolean {
-  return role === 'admin' || role === 'secretary' || role === 'finance_secretary';
+  return role === 'admin' || role === 'secretary' || role === 'finance_secretary' || role === 'welfare_officer';
 }
 
 export function canMutateTable(role: UserRole, table: SyncTableName): boolean {
@@ -247,6 +247,9 @@ export function canMutateTable(role: UserRole, table: SyncTableName): boolean {
   }
   if (role === 'accountant') {
     return table === 'transactions';
+  }
+  if (role === 'welfare_officer') {
+    return table === 'transactions' || table === 'church_notices';
   }
   return false; // 'standard' is read-only on church administration, notices publishing & accounting records
 }
@@ -373,7 +376,7 @@ const SCHEMA_STATEMENTS = [
     full_name TEXT NOT NULL,
     username TEXT NOT NULL,
     pin_hash TEXT NOT NULL,
-    role TEXT NOT NULL CHECK(role IN ('admin', 'secretary', 'finance_secretary', 'accountant', 'standard')),
+    role TEXT NOT NULL CHECK(role IN ('admin', 'secretary', 'finance_secretary', 'accountant', 'welfare_officer', 'standard')),
     profile_image TEXT DEFAULT '',
     phone TEXT DEFAULT '',
     email TEXT DEFAULT '',
@@ -630,7 +633,7 @@ export async function ensureSchema(db: D1DatabaseLike): Promise<void> {
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'")
       .first<{ sql?: string }>();
     const sqlText = String(tableInfo?.sql || '');
-    if (sqlText && !sqlText.includes('finance_secretary')) {
+    if (sqlText && (!sqlText.includes('finance_secretary') || !sqlText.includes('welfare_officer'))) {
       await db.prepare(`DROP TABLE IF EXISTS users_migrated`).run();
       await db
         .prepare(
@@ -640,7 +643,7 @@ export async function ensureSchema(db: D1DatabaseLike): Promise<void> {
             full_name TEXT NOT NULL,
             username TEXT NOT NULL,
             pin_hash TEXT NOT NULL,
-            role TEXT NOT NULL CHECK(role IN ('admin', 'secretary', 'finance_secretary', 'accountant', 'standard')),
+            role TEXT NOT NULL CHECK(role IN ('admin', 'secretary', 'finance_secretary', 'accountant', 'welfare_officer', 'standard')),
             profile_image TEXT DEFAULT '',
             phone TEXT DEFAULT '',
             email TEXT DEFAULT '',

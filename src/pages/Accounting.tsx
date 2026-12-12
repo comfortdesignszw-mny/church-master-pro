@@ -10,6 +10,10 @@ import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContaine
 import { useAuth } from "@/lib/auth";
 
 const DEFAULT_INCOME_CATEGORIES = [
+  "Charity (for The Needy)",
+  "Funeral Help (Chema)",
+  "Health and Injuries (Urwere)",
+  "Other",
   "Charity Contributions",
   "Church Rent",
   "Gifts",
@@ -19,6 +23,10 @@ const DEFAULT_INCOME_CATEGORIES = [
 ];
 
 const DEFAULT_EXPENSE_CATEGORIES = [
+  "Charity (for The Needy)",
+  "Funeral Help (Chema)",
+  "Health and Injuries (Urwere)",
+  "Other",
   "Charity work",
   "Funeral",
   "Church Rent, Bills and Utilities",
@@ -137,6 +145,7 @@ export function Accounting() {
   const [selectedFamilyMemberIds, setSelectedFamilyMemberIds] = useState<number[]>([]);
   const [familyLabel, setFamilyLabel] = useState<string>("");
   const [familySearch, setFamilySearch] = useState<string>("");
+  const [customCategoryText, setCustomCategoryText] = useState<string>("");
 
   const adultMembers = useMemo(
     () => members.filter(m => m.group === 'Adult').sort((a, b) => a.fullName.localeCompare(b.fullName)),
@@ -174,6 +183,7 @@ export function Accounting() {
     setSelectedFamilyMemberIds([]);
     setFamilyLabel("");
     setFamilySearch("");
+    setCustomCategoryText("");
   };
 
   const handleTabChange = (type: 'income' | 'expense') => {
@@ -193,6 +203,9 @@ export function Accounting() {
   const handleCategoryChange = (nextCategory: string) => {
     setForm(prev => ({ ...prev, category: nextCategory }));
     setFormError(null);
+    if (nextCategory !== 'Other') {
+      setCustomCategoryText("");
+    }
     if (activeTab === 'income' && nextCategory === 'Church Rent') {
       setMemberOption('family');
     }
@@ -829,6 +842,15 @@ export function Accounting() {
         }
       }
 
+      let finalCategory = form.category as string;
+      if (finalCategory === 'Other') {
+        if (!customCategoryText.trim()) {
+          setFormError('Please specify the custom category name below.');
+          return;
+        }
+        finalCategory = customCategoryText.trim();
+      }
+
       // Automatically map category to event ID if it matches
       let finalEventId: number | null = null;
       const matchedEvent = events.find(ev => `${ev.name} Contribution` === form.category);
@@ -840,7 +862,7 @@ export function Accounting() {
         type: form.type as 'income' | 'expense',
         amount: Number(form.amount),
         date: form.date as string,
-        category: form.category as string,
+        category: finalCategory,
         eventId: finalEventId,
         memberId: finalMemberId,
         isFamilyContribution: finalIsFamily,

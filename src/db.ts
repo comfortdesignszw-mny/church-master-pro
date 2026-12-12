@@ -179,13 +179,13 @@ export interface ChurchNotice {
   likes: string[];
   authorUserId: string;
   authorName: string;
-  authorRole: 'admin' | 'secretary' | 'finance_secretary' | 'accountant' | 'standard';
+  authorRole: 'admin' | 'secretary' | 'finance_secretary' | 'accountant' | 'welfare_officer' | 'standard';
   authorAvatar?: string;
   createdAt: string;
   editedAt?: string | null;
   editedByUserId?: string | null;
   editedByName?: string | null;
-  editedByRole?: 'admin' | 'secretary' | 'finance_secretary' | 'accountant' | 'standard' | null;
+  editedByRole?: 'admin' | 'secretary' | 'finance_secretary' | 'accountant' | 'welfare_officer' | 'standard' | null;
   isAdminEdited: boolean;
   updatedAt: string;
 }
@@ -198,7 +198,7 @@ export interface NoticeReply {
   taggedUsers: NoticeTaggedUser[];
   authorUserId: string;
   authorName: string;
-  authorRole: 'admin' | 'secretary' | 'finance_secretary' | 'accountant' | 'standard';
+  authorRole: 'admin' | 'secretary' | 'finance_secretary' | 'accountant' | 'welfare_officer' | 'standard';
   authorAvatar?: string;
   createdAt: string;
   updatedAt: string;

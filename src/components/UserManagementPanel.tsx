@@ -42,6 +42,11 @@ const ROLE_OPTIONS: Array<{ value: UserRole; label: string; summary: string }> =
     summary: 'Full access to Accounts only + Read-only across Members, Events & Bible Study'
   },
   {
+    value: 'welfare_officer',
+    label: 'Welfare Officer',
+    summary: 'Manages welfare helping hand funds (Charity for the Needy, Funeral Help, Health & Injuries) & welfare reports'
+  },
+  {
     value: 'standard',
     label: 'Standard Member',
     summary: 'Read-only access across all workspace modules'
@@ -58,6 +63,8 @@ function roleBadgeStyle(role: UserRole): string {
       return 'bg-purple-500/15 border-purple-500/30 text-purple-300';
     case 'accountant':
       return 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400';
+    case 'welfare_officer':
+      return 'bg-amber-500/15 border-amber-500/30 text-amber-300';
     default:
       return 'bg-slate-700/30 border-slate-600/30 text-slate-300';
   }
@@ -958,6 +965,7 @@ export function UserManagementPanel() {
                               <option value="secretary">Secretary</option>
                               <option value="finance_secretary">Finance Secretary</option>
                               <option value="accountant">Treasurer</option>
+                              <option value="welfare_officer">Welfare Officer</option>
                               <option value="standard">Standard Member (Read-Only)</option>
                             </select>
 

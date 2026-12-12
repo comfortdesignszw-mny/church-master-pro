@@ -74,6 +74,8 @@ function formatRoleLabel(role: UserRole | string): string {
       return 'Finance Secretary';
     case 'accountant':
       return 'Treasurer';
+    case 'welfare_officer':
+      return 'Welfare Officer';
     default:
       return 'Member';
   }
