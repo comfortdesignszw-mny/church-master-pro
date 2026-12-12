@@ -306,6 +306,7 @@ async function upsertOfflineAccountRecord(
 export async function updateCachedOfflineAccountMetadata(
   tenantId: string,
   userPartial: {
+    userId?: string;
     username: string;
     fullName?: string;
     role?: UserRole;
@@ -313,20 +314,38 @@ export async function updateCachedOfflineAccountMetadata(
     phone?: string;
     email?: string;
     position?: string;
+    mustChangePin?: boolean;
   }
 ): Promise<void> {
   try {
-    const key = `${tenantId}:${userPartial.username.toLowerCase()}`;
-    const existing = await offlineAuthDb.offline_accounts.get(key);
+    const nextUsername = userPartial.username.toLowerCase();
+    const targetKey = `${tenantId}:${nextUsername}`;
+    let existing = await offlineAuthDb.offline_accounts.get(targetKey);
+    if (!existing && userPartial.userId) {
+      const tenantRecords = await offlineAuthDb.offline_accounts
+        .where('tenantId')
+        .equals(tenantId)
+        .toArray();
+      existing = tenantRecords.find((rec) => rec.userId === userPartial.userId);
+    }
     if (!existing) return;
+
+    if (existing.key !== targetKey) {
+      await offlineAuthDb.offline_accounts.delete(existing.key);
+    }
+
     await offlineAuthDb.offline_accounts.put({
       ...existing,
+      key: targetKey,
+      username: nextUsername,
       fullName: userPartial.fullName ?? existing.fullName,
       role: userPartial.role ?? existing.role,
       profileImage: userPartial.profileImage ?? existing.profileImage,
       phone: userPartial.phone ?? existing.phone,
       email: userPartial.email ?? existing.email,
       position: userPartial.position ?? existing.position,
+      mustChangePin:
+        userPartial.mustChangePin !== undefined ? Boolean(userPartial.mustChangePin) : existing.mustChangePin,
       updatedAt: new Date().toISOString()
     });
   } catch {
@@ -577,6 +596,10 @@ interface AuthContextValue {
   }) => Promise<{ ok: boolean; error?: string; requiresChurchName?: boolean }>;
   updateActiveUserProfile: (partial: Partial<WorkspaceUser>) => void;
   updateActiveTenantProfile: (partial: Partial<WorkspaceTenant>) => void;
+  applyUpdatedSelfSession: (
+    updatedUser: WorkspaceUser,
+    options?: { freshToken?: string; newPin?: string }
+  ) => Promise<void>;
   syncNow: (options?: { forceFull?: boolean }) => Promise<void>;
 }
 
@@ -1587,6 +1610,47 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
+  const applyUpdatedSelfSession = useCallback<AuthContextValue['applyUpdatedSelfSession']>(
+    async (updatedUser, options) => {
+      const activeTenant = tenantRef.current;
+      if (!activeTenant) return;
+      if (options?.freshToken) {
+        inMemoryBearerToken = options.freshToken;
+      }
+      setUser(updatedUser);
+      userRef.current = updatedUser;
+      saveStoredSession(updatedUser, activeTenant);
+
+      await updateCachedOfflineAccountMetadata(activeTenant.id, {
+        userId: updatedUser.id,
+        username: updatedUser.username,
+        fullName: updatedUser.fullName,
+        role: updatedUser.role,
+        profileImage: updatedUser.profileImage,
+        phone: updatedUser.phone,
+        email: updatedUser.email,
+        position: updatedUser.position,
+        mustChangePin: updatedUser.mustChangePin
+      });
+
+      if (options?.newPin && /^\d{4}$/.test(options.newPin)) {
+        const pinVerifier = await createOfflinePinVerifier(options.newPin);
+        await upsertOfflineAccountRecord(activeTenant, updatedUser, pinVerifier);
+      }
+
+      await isolateIndexedDbPersonalProfile(activeTenant.id, updatedUser);
+      setKnownWorkspaces(
+        saveKnownWorkspace({
+          tenantId: activeTenant.id,
+          churchName: activeTenant.name,
+          lastUsername: updatedUser.username,
+          lastUsedAt: new Date().toISOString()
+        })
+      );
+    },
+    []
+  );
+
   const permissions = getRolePermissions(user?.role || 'standard');
 
   return (
@@ -1616,6 +1680,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         firstTimePinReset,
         updateActiveUserProfile,
         updateActiveTenantProfile,
+        applyUpdatedSelfSession,
         syncNow
       }}
     >

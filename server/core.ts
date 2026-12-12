@@ -1722,13 +1722,47 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       const body = await readJsonBody(request);
       if (!body) return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
 
-      const nextFullName = body.fullName !== undefined ? String(body.fullName).trim() : String(targetUser.full_name);
+      const currentUsername = String(targetUser.username || '').toLowerCase();
+      const nextFullName = body.fullName !== undefined
+        ? String(body.fullName).trim().slice(0, 100)
+        : String(targetUser.full_name);
+      let nextUsername = currentUsername;
+
+      if (body.username !== undefined) {
+        const rawUsernameInput = String(body.username).trim().toLowerCase();
+        if (rawUsernameInput !== currentUsername && auth.claims.role !== 'admin') {
+          return jsonResponse({ error: 'Forbidden: Only Church Admins can edit account usernames.' }, 403);
+        }
+        const validatedUsername = validateUsername(rawUsernameInput);
+        if (!validatedUsername) {
+          return jsonResponse({
+            error: 'Username must be 3–32 characters (letters, numbers, dot, underscore, or hyphen).'
+          }, 400);
+        }
+        if (validatedUsername !== currentUsername) {
+          const dup = await ctx.db
+            .prepare('SELECT id FROM users WHERE tenant_id = ? AND LOWER(username) = ? AND id != ?')
+            .bind(auth.claims.tenantId, validatedUsername, targetId)
+            .first();
+          if (dup) {
+            return jsonResponse({
+              error: `Username "${validatedUsername}" already exists in this church workspace.`
+            }, 409);
+          }
+        }
+        nextUsername = validatedUsername;
+      }
+
+      if (nextFullName !== String(targetUser.full_name || '').trim() && auth.claims.role !== 'admin') {
+        return jsonResponse({ error: 'Forbidden: Only Church Admins can edit user display names.' }, 403);
+      }
+
       const nextRole = body.role !== undefined ? String(body.role) : String(targetUser.role);
       const nextActive = body.isActive !== undefined ? (body.isActive ? 1 : 0) : Number(targetUser.is_active);
       const now = new Date().toISOString();
 
       if (!nextFullName || nextFullName.length < 2) {
-        return jsonResponse({ error: 'Full name cannot be empty.' }, 400);
+        return jsonResponse({ error: 'Full name must be at least 2 characters.' }, 400);
       }
       if (!VALID_ROLES.has(nextRole)) {
         return jsonResponse({ error: 'Invalid role.' }, 400);
@@ -1749,27 +1783,54 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         }
       }
 
-      if (body.pin !== undefined && String(body.pin).trim() !== '') {
+      const hasPinReset = body.pin !== undefined && String(body.pin).trim() !== '';
+      if (hasPinReset) {
         const nextPin = validatePin(String(body.pin));
         if (!nextPin) return jsonResponse({ error: 'New PIN must be exactly 4 numeric digits.' }, 400);
         const newHash = await hashPin(nextPin);
-        const resetMustChange = targetId === auth.claims.userId ? 0 : 1;
+        const resetMustChange =
+          body.requirePinChange !== undefined
+            ? body.requirePinChange
+              ? 1
+              : 0
+            : targetId === auth.claims.userId
+              ? 0
+              : 1;
         await ctx.db
-          .prepare('UPDATE users SET full_name = ?, role = ?, is_active = ?, pin_hash = ?, must_change_pin = ?, pin_updated_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
-          .bind(nextFullName, nextRole, nextActive, newHash, resetMustChange, now, now, targetId, auth.claims.tenantId)
+          .prepare(
+            `UPDATE users
+             SET full_name = ?, username = ?, role = ?, is_active = ?, pin_hash = ?, must_change_pin = ?, pin_updated_at = ?, updated_at = ?
+             WHERE id = ? AND tenant_id = ?`
+          )
+          .bind(nextFullName, nextUsername, nextRole, nextActive, newHash, resetMustChange, now, now, targetId, auth.claims.tenantId)
           .run();
         await recordPinResetAudit(ctx.db, {
           tenantId: auth.claims.tenantId,
           userId: targetId,
-          resetType: resetMustChange === 1 ? 'admin_reset' : 'user_self_change',
+          resetType: targetId === auth.claims.userId ? 'user_self_change' : 'admin_reset',
           initiatedByUserId: auth.claims.userId,
           status: resetMustChange === 1 ? 'pending' : 'completed',
           createdAt: now
         });
       } else {
         await ctx.db
-          .prepare('UPDATE users SET full_name = ?, role = ?, is_active = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
-          .bind(nextFullName, nextRole, nextActive, now, targetId, auth.claims.tenantId)
+          .prepare(
+            `UPDATE users
+             SET full_name = ?, username = ?, role = ?, is_active = ?, updated_at = ?
+             WHERE id = ? AND tenant_id = ?`
+          )
+          .bind(nextFullName, nextUsername, nextRole, nextActive, now, targetId, auth.claims.tenantId)
+          .run();
+      }
+
+      if (nextFullName !== String(targetUser.full_name || '').trim()) {
+        await ctx.db
+          .prepare(
+            `UPDATE settings_personal
+             SET name = ?, updated_at = ?
+             WHERE tenant_id = ? AND user_id = ? AND deleted_at IS NULL`
+          )
+          .bind(nextFullName, now, auth.claims.tenantId, targetId)
           .run();
       }
 
@@ -1778,7 +1839,28 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         .bind(targetId, auth.claims.tenantId)
         .first<Record<string, unknown>>();
 
-      return jsonResponse({ user: formatPublicUser(updated!) });
+      const publicUser = formatPublicUser(updated!);
+      ctx.onTenantDataChanged?.(auth.claims.tenantId, 'user_updated');
+
+      if (targetId === auth.claims.userId) {
+        const refreshedClaims: AuthSessionClaims = {
+          userId: publicUser.id,
+          tenantId: publicUser.tenantId,
+          username: publicUser.username,
+          fullName: publicUser.fullName,
+          role: publicUser.role as UserRole,
+          exp: Date.now() + SESSION_TTL_MS
+        };
+        const secret = await resolveSigningSecret(ctx.db, ctx.sessionSecret);
+        const freshToken = await signSessionToken(refreshedClaims, secret);
+        return jsonResponse(
+          { user: publicUser, token: freshToken },
+          200,
+          { 'Set-Cookie': buildSessionCookieHeader(request, freshToken, SESSION_TTL_SECONDS) }
+        );
+      }
+
+      return jsonResponse({ user: publicUser });
     }
 
     // 9. Cloud Sync Push (Authenticated + RBAC Enforced per Table)
