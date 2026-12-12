@@ -198,8 +198,16 @@ async function startServer() {
   };
 
   const buildWebRequest = (req: express.Request): Request => {
-    const forwardedProto = req.get('x-forwarded-proto')?.split(',')[0]?.trim();
-    const protocol = forwardedProto === 'https' || forwardedProto === 'http' ? forwardedProto : (req.protocol || 'http');
+    const forwardedProto = req.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+    const cfVisitor = req.get('cf-visitor') || '';
+    const originHeader = req.get('origin') || req.get('referer') || '';
+    const inferredHttps =
+      forwardedProto === 'https' ||
+      cfVisitor.includes('"https"') ||
+      originHeader.startsWith('https://');
+    const protocol = forwardedProto === 'https' || forwardedProto === 'http'
+      ? forwardedProto
+      : (inferredHttps ? 'https' : (req.protocol || 'http'));
     const host = req.get('x-forwarded-host')?.split(',')[0]?.trim() || req.get('host') || 'localhost:3000';
     let fullUrl = `http://localhost:3000${req.originalUrl}`;
     try {

@@ -10,7 +10,7 @@ import { useAuth } from "@/lib/auth";
 import {
   Download, Menu, Moon, Sun, Sparkles,
   Search, Users, Calendar, Coins, X, Cloud, CloudOff,
-  RefreshCw, LogOut, AlertCircle, Bell, BellRing, Volume2, VolumeX, CheckCheck, Trash2, BookOpen, Gift, Check, ArrowUpRight, Megaphone
+  RefreshCw, LogOut, AlertCircle, Bell, BellRing, Volume2, VolumeX, CheckCheck, Trash2, BookOpen, Gift, Check, ArrowUpRight, Megaphone, KeyRound
 } from "lucide-react";
 import {
   dispatchPushNotification,
@@ -44,10 +44,17 @@ function AuthenticatedShell() {
     permissions,
     isOfflineSession,
     isLocalSandbox,
+    needsServerReauth,
+    reverifyActiveSession,
     syncState,
     syncNow,
     logout
   } = useAuth();
+
+  const [showReconnectModal, setShowReconnectModal] = useState(false);
+  const [reconnectPin, setReconnectPin] = useState("");
+  const [reconnectError, setReconnectError] = useState("");
+  const [reconnectSubmitting, setReconnectSubmitting] = useState(false);
 
   const [showBibleStudyBanner, setShowBibleStudyBanner] = useState(false);
   const [hideEventTicker, setHideEventTicker] = useState(false);
@@ -182,8 +189,15 @@ function AuthenticatedShell() {
       }
     };
 
+    const onOpenReconnect = () => {
+      setReconnectError("");
+      setReconnectPin("");
+      setShowReconnectModal(true);
+    };
+
     window.addEventListener(NOTIFICATIONS_EVENT, onNotifUpdate);
     window.addEventListener('cm-navigate-route', onNavEvent);
+    window.addEventListener('cm-open-reconnect-sync', onOpenReconnect);
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.addEventListener('message', onSwMessage);
     }
@@ -191,6 +205,7 @@ function AuthenticatedShell() {
     return () => {
       window.removeEventListener(NOTIFICATIONS_EVENT, onNotifUpdate);
       window.removeEventListener('cm-navigate-route', onNavEvent);
+      window.removeEventListener('cm-open-reconnect-sync', onOpenReconnect);
       if ('serviceWorker' in navigator) {
         navigator.serviceWorker.removeEventListener('message', onSwMessage);
       }
@@ -636,25 +651,38 @@ function AuthenticatedShell() {
             {/* Cloud Sync Indicator / Manual Trigger */}
             {!isLocalSandbox && (
               <button
-                onClick={() => void syncNow({ forceFull: true })}
+                type="button"
+                onClick={() => {
+                  if (needsServerReauth) {
+                    setReconnectError("");
+                    setReconnectPin("");
+                    setShowReconnectModal(true);
+                    return;
+                  }
+                  void syncNow({ forceFull: true });
+                }}
                 disabled={syncState.status === 'syncing'}
                 title={
-                  syncState.errorMessage
-                    ? syncState.errorMessage
-                    : syncState.lastSyncedAt
-                      ? `Last synced: ${new Date(syncState.lastSyncedAt).toLocaleTimeString()}`
-                      : 'Sync with Cloudflare D1'
+                  needsServerReauth
+                    ? 'Session verification required — click to enter your 4-digit PIN and resume sync'
+                    : syncState.errorMessage
+                      ? syncState.errorMessage
+                      : syncState.lastSyncedAt
+                        ? `Last synced: ${new Date(syncState.lastSyncedAt).toLocaleTimeString()}`
+                        : 'Sync with Cloudflare D1'
                 }
-                className={`p-1.5 md:px-2.5 md:py-1.5 rounded border flex items-center gap-1.5 transition text-[10px] md:text-xs font-semibold ${
-                  syncState.status === 'error'
-                    ? 'bg-rose-950/40 border-rose-500/30 text-rose-400 hover:bg-rose-950/60'
+                className={`p-1.5 md:px-2.5 md:py-1.5 rounded border flex items-center gap-1.5 transition text-[10px] md:text-xs font-semibold cursor-pointer ${
+                  syncState.status === 'error' || needsServerReauth
+                    ? 'bg-rose-950/40 border-rose-500/35 text-rose-300 hover:bg-rose-950/60'
                     : syncState.status === 'offline' || isOfflineSession
-                      ? 'bg-midnight-950 border-midnight-800 text-amber-400 hover:bg-midnight-900'
+                      ? 'bg-midnight-950 border-amber-500/30 text-amber-400 hover:bg-midnight-900'
                       : 'bg-midnight-950 border-emerald-500/25 text-emerald-400 hover:bg-midnight-900'
                 }`}
               >
                 {syncState.status === 'syncing' ? (
                   <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                ) : needsServerReauth ? (
+                  <KeyRound className="w-3.5 h-3.5 shrink-0" />
                 ) : syncState.status === 'error' ? (
                   <AlertCircle className="w-3.5 h-3.5 shrink-0" />
                 ) : syncState.status === 'offline' || isOfflineSession ? (
@@ -662,14 +690,16 @@ function AuthenticatedShell() {
                 ) : (
                   <Cloud className="w-3.5 h-3.5 shrink-0" />
                 )}
-                <span className="hidden md:inline">
+                <span className="hidden md:inline whitespace-nowrap">
                   {syncState.status === 'syncing'
                     ? 'Syncing...'
-                    : syncState.status === 'error'
-                      ? 'Sync Retry'
-                      : syncState.status === 'offline' || isOfflineSession
-                        ? `Offline${syncState.pendingCount > 0 ? ` (${syncState.pendingCount})` : ''}`
-                        : `D1 Synced${syncState.pendingCount > 0 ? ` (${syncState.pendingCount})` : ''}`}
+                    : needsServerReauth
+                      ? 'Reconnect Sync'
+                      : syncState.status === 'error'
+                        ? 'Sync Retry'
+                        : syncState.status === 'offline' || isOfflineSession
+                          ? `Offline${syncState.pendingCount > 0 ? ` (${syncState.pendingCount})` : ''}`
+                          : `D1 Synced${syncState.pendingCount > 0 ? ` (${syncState.pendingCount})` : ''}`}
                 </span>
               </button>
             )}
@@ -1143,6 +1173,123 @@ function AuthenticatedShell() {
 
       {/* First-Login Secret PIN Replacement Prompt (for Admin/Secretary provisioned accounts) */}
       <FirstLoginPinModal />
+
+      {/* Inline Cloud Sync Session Re-Verification Modal */}
+      {showReconnectModal && (
+        <div
+          className="fixed inset-0 z-[340] bg-midnight-950/80 backdrop-blur-md flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Reconnect Cloud Sync"
+        >
+          <div className="w-full max-w-md bg-midnight-900 border border-gold-500/30 rounded-2xl shadow-[0_25px_70px_rgba(0,0,0,0.85)] overflow-hidden">
+            <div className="px-5 py-4 border-b border-midnight-800 bg-midnight-950/80 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-lg bg-gold-500/15 border border-gold-500/30 flex items-center justify-center shrink-0">
+                  <KeyRound className="w-4 h-4 text-gold-400" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-white truncate">Reconnect Cloud Sync</h3>
+                  <p className="text-[11px] text-slate-400 truncate">
+                    {tenant?.name} • @{user?.username}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowReconnectModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-midnight-800 transition cursor-pointer"
+                aria-label="Close reconnect dialog"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!/^\d{4}$/.test(reconnectPin)) {
+                  setReconnectError("Enter your 4-digit secret PIN.");
+                  return;
+                }
+                setReconnectSubmitting(true);
+                setReconnectError("");
+                try {
+                  const res = await reverifyActiveSession(reconnectPin);
+                  if (!res.ok) {
+                    setReconnectError(res.error || "Could not verify PIN. Please try again.");
+                    return;
+                  }
+                  setReconnectPin("");
+                  setShowReconnectModal(false);
+                } finally {
+                  setReconnectSubmitting(false);
+                }
+              }}
+              className="p-5 space-y-4"
+            >
+              <p className="text-xs text-slate-300 leading-relaxed">
+                Enter your 4-digit PIN to refresh your cloud session and immediately sync across devices.
+                {syncState.pendingCount > 0
+                  ? ` Your ${syncState.pendingCount} locally saved change(s) are safely preserved on this device.`
+                  : " All local IndexedDB data remains preserved on this device."}
+              </p>
+
+              {reconnectError && (
+                <div className="p-3 rounded-lg bg-rose-950/40 border border-rose-500/30 text-rose-300 text-xs font-semibold">
+                  {reconnectError}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-1.5">
+                  4-Digit Account PIN
+                </label>
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  autoFocus
+                  maxLength={4}
+                  value={reconnectPin}
+                  onChange={(e) => setReconnectPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
+                  placeholder="••••"
+                  className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-4 py-2.5 text-center text-base font-black tracking-[0.5em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowReconnectModal(false);
+                    logout();
+                  }}
+                  className="px-3 py-2 rounded-lg text-xs font-semibold text-slate-400 hover:text-rose-400 hover:bg-midnight-950 transition cursor-pointer"
+                >
+                  Switch Account
+                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowReconnectModal(false)}
+                    className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-midnight-950 border border-midnight-800 text-slate-300 hover:text-white transition cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={reconnectSubmitting || reconnectPin.length !== 4}
+                    className="px-4 py-2 rounded-lg text-xs font-bold bg-gold-500 hover:bg-gold-400 text-midnight-950 transition disabled:opacity-50 cursor-pointer flex items-center gap-1.5"
+                  >
+                    {reconnectSubmitting && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                    {reconnectSubmitting ? "Verifying..." : "Verify & Sync"}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* Terms of Use & Privacy Policy Modal */}
       <LegalDocsModal

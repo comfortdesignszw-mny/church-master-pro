@@ -11,6 +11,7 @@ import {
   setOutboxChangeListener,
   getTenantDatabase,
   migrateLegacyDataIntoActiveDb,
+  ensureDurableDeviceStorage,
   type ChurchNotice,
   type NoticeReply,
   type SyncTableName
@@ -608,6 +609,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const needsServerReauthRef = useRef(needsServerReauth);
   needsServerReauthRef.current = needsServerReauth;
+  const initialAuthCheckRef = useRef<Promise<void> | null>(null);
 
   const markServerReauthNeeded = useCallback((needed = true) => {
     if (needed) {
@@ -616,54 +618,96 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setNeedsServerReauth(needed);
   }, []);
 
-  // Initialize active DB & keep 30-day rolling server session active automatically without timeout lockouts
+  // Initialize active DB, request durable storage, & verify 30-day rolling server session before syncing
   useEffect(() => {
-    if (stored) {
-      if (stored.tenant.id === 'LOCAL-SANDBOX') {
-        switchActiveDatabase(null);
-      } else {
-        switchActiveDatabase(stored.tenant.id);
-        if (navigator.onLine) {
-          fetchWithRetry('/api/auth/me', {
-            credentials: 'include',
-            headers: {
-              'X-Requested-With': 'XMLHttpRequest',
-              ...(inMemoryBearerToken ? { Authorization: `Bearer ${inMemoryBearerToken}` } : {})
-            }
-          }, { maxAttempts: 3, baseDelayMs: 500 })
-            .then(async (res) => {
-              if (res.status === 401) {
-                inMemoryBearerToken = null;
-                setNeedsServerReauth(true);
-                setSyncState(prev => ({
-                  ...prev,
-                  status: 'error',
-                  errorMessage: 'Session verification required (401). Sign in or re-enter your PIN.'
-                }));
-                return;
-              }
-              if (!res.ok) return;
-              const { data } = await parseResponseJson(res);
-              if (data?.token && data?.user && data?.tenant) {
-                inMemoryBearerToken = data.token;
-                setNeedsServerReauth(false);
-                setIsOfflineSession(false);
-                setUser(data.user);
-                setTenant(data.tenant);
-                userRef.current = data.user;
-                tenantRef.current = data.tenant;
-                saveStoredSession(data.user, data.tenant);
-                void upsertOfflineAccountRecord(data.tenant, data.user);
-                void isolateIndexedDbPersonalProfile(data.tenant.id, data.user);
-                setTimeout(() => {
-                  void syncNow();
-                }, 40);
-              }
-            })
-            .catch(() => {});
+    void ensureDurableDeviceStorage();
+    if (!stored) return;
+
+    if (stored.tenant.id === 'LOCAL-SANDBOX') {
+      switchActiveDatabase(null);
+      return;
+    }
+
+    switchActiveDatabase(stored.tenant.id);
+    const activeTenantId = stored.tenant.id;
+
+    // Immediately hydrate pending queue count & lastSyncedAt from IndexedDB
+    void (async () => {
+      try {
+        const targetDb = getTenantDatabase(activeTenantId);
+        const [count, meta] = await Promise.all([
+          targetDb.sync_outbox.count(),
+          targetDb.sync_meta.get('lastSyncedAt')
+        ]);
+        setSyncState(prev => ({
+          ...prev,
+          status: navigator.onLine ? prev.status : 'offline',
+          pendingCount: count,
+          lastSyncedAt: meta?.value || prev.lastSyncedAt,
+          errorMessage: navigator.onLine ? prev.errorMessage : 'Device is offline. Changes queued locally.'
+        }));
+      } catch {
+        // safe ignore
+      }
+    })();
+
+    if (!navigator.onLine) {
+      setIsOfflineSession(true);
+      return;
+    }
+
+    let shouldSyncAfterAuth = false;
+    const authPromise = (async () => {
+      try {
+        const res = await fetchWithRetry('/api/auth/me', {
+          credentials: 'include',
+          headers: {
+            'X-Requested-With': 'XMLHttpRequest',
+            ...(inMemoryBearerToken ? { Authorization: `Bearer ${inMemoryBearerToken}` } : {})
+          }
+        }, { maxAttempts: 3, baseDelayMs: 500 });
+
+        if (res.status === 401) {
+          inMemoryBearerToken = null;
+          setNeedsServerReauth(true);
+          setSyncState(prev => ({
+            ...prev,
+            status: 'error',
+            errorMessage: 'Tap to verify your 4-digit PIN and resume cloud sync.'
+          }));
+          return;
+        }
+        if (!res.ok) return;
+
+        const { data } = await parseResponseJson(res);
+        if (data?.token && data?.user && data?.tenant) {
+          inMemoryBearerToken = data.token;
+          setNeedsServerReauth(false);
+          setIsOfflineSession(false);
+          setUser(data.user);
+          setTenant(data.tenant);
+          userRef.current = data.user;
+          tenantRef.current = data.tenant;
+          saveStoredSession(data.user, data.tenant);
+          void upsertOfflineAccountRecord(data.tenant, data.user);
+          void isolateIndexedDbPersonalProfile(data.tenant.id, data.user);
+          shouldSyncAfterAuth = true;
+        }
+      } catch {
+        // Preserve cached session while offline or during transient network issues
+      } finally {
+        if (initialAuthCheckRef.current === authPromise) {
+          initialAuthCheckRef.current = null;
+        }
+        if (shouldSyncAfterAuth) {
+          setTimeout(() => {
+            void syncNow();
+          }, 25);
         }
       }
-    }
+    })();
+
+    initialAuthCheckRef.current = authPromise;
   }, []);
 
   // Continuously update lastActiveAt on user actions / visibility changes
@@ -771,6 +815,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const syncNow = useCallback(async (options?: { forceFull?: boolean }) => {
+    if (initialAuthCheckRef.current) {
+      try {
+        await initialAuthCheckRef.current;
+      } catch {
+        // safe ignore
+      }
+    }
+
     const activeTenant = tenantRef.current;
     const activeUser = userRef.current;
     if (!activeTenant || activeTenant.id === 'LOCAL-SANDBOX') {
@@ -780,6 +832,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     if (!navigator.onLine) {
       setSyncState(prev => ({ ...prev, status: 'offline', errorMessage: 'Device is offline. Changes queued locally.' }));
+      await refreshPendingCount(activeTenant.id);
+      return;
+    }
+
+    if (needsServerReauthRef.current && !inMemoryBearerToken && !options?.forceFull) {
       await refreshPendingCount(activeTenant.id);
       return;
     }
@@ -827,10 +884,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         status: 'synced',
         lastSyncedAt: res.serverTime || new Date().toISOString(),
         pendingCount: res.pendingCount,
-        errorMessage: null
+        errorMessage: res.error || null
       });
     } else {
-      if (res.error && (res.error.includes('401') || res.error.toLowerCase().includes('unauthorized'))) {
+      const isAuthError = Boolean(
+        res.error && (res.error.includes('401') || res.error.toLowerCase().includes('unauthorized'))
+      );
+      if (isAuthError) {
         inMemoryBearerToken = null;
         setNeedsServerReauth(true);
       }
@@ -838,7 +898,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         status: navigator.onLine ? 'error' : 'offline',
         lastSyncedAt: prev.lastSyncedAt,
         pendingCount: res.pendingCount,
-        errorMessage: res.error || 'Sync failed'
+        errorMessage: isAuthError
+          ? 'Tap to verify your 4-digit PIN and resume cloud sync.'
+          : res.error || 'Sync failed'
       }));
     }
   }, [refreshPendingCount, handleNewRemoteNotices, handleNewRemoteReplies]);

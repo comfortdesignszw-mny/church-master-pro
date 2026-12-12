@@ -57,6 +57,8 @@ export interface Transaction {
   amount: number;
   eventId?: number | null;
   memberId?: number | null;
+  eventSyncId?: string | null;
+  memberSyncId?: string | null;
   date: string;
   notes: string;
 }
@@ -140,6 +142,7 @@ export interface ReadingGroupProgress {
   updatedAt?: string;
   groupName: string;
   topicId: number;
+  topicSyncId?: string;
   completedVerses: string[];
   progressPercent: number;
   lastUpdated: string;
@@ -203,6 +206,8 @@ export interface SyncOutboxItem {
   syncId: string;
   updatedAt: string;
   payload: Record<string, unknown>;
+  retryCount?: number;
+  lastError?: string;
 }
 
 export interface SyncMetadataItem {
@@ -210,13 +215,35 @@ export interface SyncMetadataItem {
   value: string;
 }
 
-// Flag to prevent infinite outbox queuing when applying incoming cloud sync records
-let applyingRemoteSync = false;
+// Reference-counted lock to prevent infinite outbox queuing when applying incoming cloud sync records
+let applyingRemoteSyncDepth = 0;
 export function setApplyingRemoteSync(val: boolean) {
-  applyingRemoteSync = val;
+  if (val) {
+    applyingRemoteSyncDepth++;
+  } else {
+    applyingRemoteSyncDepth = Math.max(0, applyingRemoteSyncDepth - 1);
+  }
 }
 export function isApplyingRemoteSync(): boolean {
-  return applyingRemoteSync;
+  return applyingRemoteSyncDepth > 0;
+}
+
+let persistentStorageRequested = false;
+export async function ensureDurableDeviceStorage(): Promise<boolean> {
+  try {
+    if (typeof navigator === 'undefined' || !navigator.storage?.persist) {
+      return false;
+    }
+    if (!persistentStorageRequested) {
+      persistentStorageRequested = true;
+      const alreadyPersisted = navigator.storage.persisted ? await navigator.storage.persisted() : false;
+      if (alreadyPersisted) return true;
+      return await navigator.storage.persist();
+    }
+    return navigator.storage.persisted ? await navigator.storage.persisted() : false;
+  } catch {
+    return false;
+  }
 }
 
 let outboxListener: (() => void) | null = null;
@@ -254,28 +281,34 @@ async function enqueueOutboxItem(
 
     if (op === 'upsert') {
       if (table === 'transactions') {
-        if (payload.memberId === -1) {
-          payload.memberSyncId = 'COLLECTIVE';
-        } else if (typeof payload.memberId === 'number') {
-          const m = await dbInstance.members.get(payload.memberId);
-          payload.memberSyncId = m?.syncId || null;
-        } else {
-          payload.memberSyncId = null;
+        if (typeof payload.memberSyncId !== 'string' || !payload.memberSyncId) {
+          if (payload.memberId === -1) {
+            payload.memberSyncId = 'COLLECTIVE';
+          } else if (typeof payload.memberId === 'number') {
+            const m = await dbInstance.members.get(payload.memberId);
+            payload.memberSyncId = m?.syncId || null;
+          } else {
+            payload.memberSyncId = null;
+          }
         }
 
-        if (typeof payload.eventId === 'number') {
-          const ev = await dbInstance.events.get(payload.eventId);
-          payload.eventSyncId = ev?.syncId || null;
-        } else {
-          payload.eventSyncId = null;
+        if (typeof payload.eventSyncId !== 'string' || !payload.eventSyncId) {
+          if (typeof payload.eventId === 'number') {
+            const ev = await dbInstance.events.get(payload.eventId);
+            payload.eventSyncId = ev?.syncId || null;
+          } else {
+            payload.eventSyncId = null;
+          }
         }
       } else if (table === 'reading_progress') {
-        const topicId = Number(payload.topicId);
-        if (!Number.isNaN(topicId) && topicId > 0) {
-          const topic = await dbInstance.study_topics.get(topicId);
-          payload.topicSyncId = topic?.syncId || '';
-        } else {
-          payload.topicSyncId = '';
+        if (typeof payload.topicSyncId !== 'string' || !payload.topicSyncId) {
+          const topicId = Number(payload.topicId);
+          if (!Number.isNaN(topicId) && topicId > 0) {
+            const topic = await dbInstance.study_topics.get(topicId);
+            payload.topicSyncId = topic?.syncId || '';
+          } else {
+            payload.topicSyncId = '';
+          }
         }
       }
     }
@@ -431,7 +464,7 @@ export class ChurchMasterDatabase extends Dexie {
       const table = this.table(tableName);
 
       table.hook('creating', (_primKey, obj: Record<string, unknown>, trans: DexieTransaction) => {
-        if (applyingRemoteSync) return;
+        if (applyingRemoteSyncDepth > 0) return;
         const syncId = typeof obj.syncId === 'string' && obj.syncId ? obj.syncId : crypto.randomUUID();
         const updatedAt = typeof obj.updatedAt === 'string' && obj.updatedAt ? obj.updatedAt : new Date().toISOString();
         obj.syncId = syncId;
@@ -444,7 +477,7 @@ export class ChurchMasterDatabase extends Dexie {
       });
 
       table.hook('updating', (mods: Record<string, unknown>, _primKey, obj: Record<string, unknown>, trans: DexieTransaction) => {
-        if (applyingRemoteSync) return;
+        if (applyingRemoteSyncDepth > 0) return;
         const syncId = typeof obj.syncId === 'string' && obj.syncId ? obj.syncId : crypto.randomUUID();
         const updatedAt = new Date().toISOString();
         const merged = { ...obj, ...mods, syncId, updatedAt };
@@ -457,7 +490,7 @@ export class ChurchMasterDatabase extends Dexie {
       });
 
       table.hook('deleting', (_primKey, obj: Record<string, unknown>, trans: DexieTransaction) => {
-        if (applyingRemoteSync) return;
+        if (applyingRemoteSyncDepth > 0) return;
         const syncId = typeof obj?.syncId === 'string' ? obj.syncId : '';
         if (!syncId) return;
         const updatedAt = new Date().toISOString();
@@ -471,8 +504,7 @@ export class ChurchMasterDatabase extends Dexie {
     this.on('ready', async () => {
       const backup = consumePendingIndexedDbBackup(this.name);
       if (!backup) return;
-      const prevFlag = applyingRemoteSync;
-      applyingRemoteSync = true;
+      setApplyingRemoteSync(true);
       try {
         for (const [storeName, rawRows] of Object.entries(backup)) {
           if (!Array.isArray(rawRows) || rawRows.length === 0) continue;
@@ -492,7 +524,7 @@ export class ChurchMasterDatabase extends Dexie {
           }
         }
       } finally {
-        applyingRemoteSync = prevFlag;
+        setApplyingRemoteSync(false);
       }
     });
   }

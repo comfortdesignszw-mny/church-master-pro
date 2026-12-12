@@ -1,5 +1,6 @@
 import {
   backfillUnsyncedLocalRecords,
+  ensureDurableDeviceStorage,
   flushPendingOutboxEnqueues,
   getTenantDatabase,
   setApplyingRemoteSync,
@@ -102,8 +103,9 @@ const TABLE_PUSH_PRIORITY: Record<SyncTableName, number> = {
   bible_versions: 12
 };
 
-const MAX_BATCH_ITEMS = 20;
-const MAX_BATCH_BYTES = 1_400_000;
+const MAX_BATCH_ITEMS = 15;
+const MAX_BATCH_BYTES = 750_000;
+const MAX_OUTBOX_ITEM_RETRIES = 4;
 
 export const SYNC_BROADCAST_CHANNEL = 'church-master-sync';
 
@@ -123,6 +125,8 @@ let queuedOptions: RunCloudSyncOptions | null = null;
 
 function chunkOutboxItems(items: SyncOutboxItem[]): SyncOutboxItem[][] {
   const sorted = [...items].sort((a, b) => {
+    const retryDiff = (a.retryCount ?? 0) - (b.retryCount ?? 0);
+    if (retryDiff !== 0) return retryDiff;
     const pDiff = (TABLE_PUSH_PRIORITY[a.table] ?? 99) - (TABLE_PUSH_PRIORITY[b.table] ?? 99);
     if (pDiff !== 0) return pDiff;
     return (a.id ?? 0) - (b.id ?? 0);
@@ -161,16 +165,25 @@ async function upsertBySyncId(
   record: Record<string, unknown>,
   deletedAt: string | null
 ): Promise<'inserted' | 'updated' | 'deleted' | 'noop'> {
-  const existing = await (table as any).where('syncId').equals(syncId).first();
+  const matches = await (table as any).where('syncId').equals(syncId).toArray();
+  const primary = matches[0];
+
+  // Clean up any duplicate rows sharing the same syncId
+  for (let i = 1; i < matches.length; i++) {
+    if (matches[i]?.id !== undefined) {
+      await (table as any).delete(matches[i].id);
+    }
+  }
+
   if (deletedAt) {
-    if (existing?.id !== undefined) {
-      await (table as any).delete(existing.id);
+    if (primary?.id !== undefined) {
+      await (table as any).delete(primary.id);
       return 'deleted';
     }
     return 'noop';
   }
-  if (existing?.id !== undefined) {
-    await (table as any).update(existing.id, record);
+  if (primary?.id !== undefined) {
+    await (table as any).update(primary.id, record);
     return 'updated';
   }
   await (table as any).add(record);
@@ -209,6 +222,7 @@ async function executeSingleSyncPass(
     onNewRemoteReplies
   } = options;
 
+  void ensureDurableDeviceStorage();
   const activeDb = getTenantDatabase(tenantId);
 
   // Wait for any Dexie trans.on('complete') outbox writes before draining
@@ -224,14 +238,47 @@ async function executeSingleSyncPass(
   }
 
   let pushedAny = false;
+  const deferredPushWarnings: string[] = [];
 
-  // 1. Push local outbox mutations first (ordered parent-first & size-chunked; bible_versions isolated)
+  // 1. Push local outbox mutations first (ordered parent-first, bisected on bad items so one bad record never jams sync)
   const outboxItems = await activeDb.sync_outbox.orderBy('id').toArray();
   if (outboxItems.length > 0) {
     const standardItems = outboxItems.filter(item => item.table !== 'bible_versions');
     const bibleItems = outboxItems.filter(item => item.table === 'bible_versions');
 
-    const pushBatch = async (batch: SyncOutboxItem[]) => {
+    const deleteProcessedOutboxItem = async (item: SyncOutboxItem) => {
+      if (item.id === undefined) return;
+      const latest = await activeDb.sync_outbox.get(item.id);
+      if (latest && latest.updatedAt === item.updatedAt) {
+        await activeDb.sync_outbox.delete(item.id);
+      }
+    };
+
+    const recordRetryOrQuarantine = async (item: SyncOutboxItem, reason: string, isPermanent: boolean) => {
+      if (item.id === undefined) return;
+      const nextRetry = (item.retryCount ?? 0) + 1;
+      if (isPermanent || nextRetry >= MAX_OUTBOX_ITEM_RETRIES) {
+        await activeDb.sync_meta.put({
+          key: 'lastRejectedSyncItem',
+          value: JSON.stringify({
+            table: item.table,
+            syncId: item.syncId,
+            reason: reason.slice(0, 200),
+            at: new Date().toISOString()
+          })
+        });
+        await deleteProcessedOutboxItem(item);
+        deferredPushWarnings.push(`${item.table}: ${reason}`);
+      } else {
+        await activeDb.sync_outbox.update(item.id, {
+          retryCount: nextRetry,
+          lastError: reason.slice(0, 200)
+        });
+        deferredPushWarnings.push(`${item.table}: ${reason}`);
+      }
+    };
+
+    const pushBatch = async (batch: SyncOutboxItem[]): Promise<void> => {
       if (batch.length === 0) return;
 
       const pushRes = await fetchWithRetry('/api/sync/push', {
@@ -259,25 +306,62 @@ async function executeSingleSyncPass(
         error?: string;
       }>(pushRes);
 
+      if (pushRes.status === 401) {
+        throw new Error(pushJson?.error || 'Session verification required (401)');
+      }
+
       if (!pushRes.ok) {
-        throw new Error(pushJson?.error || rawText || `Push sync failed (${pushRes.status})`);
+        const errText = pushJson?.error || (rawText && rawText.length < 180 ? rawText : '') || `Push sync failed (${pushRes.status})`;
+
+        // Bisect batch so one bad or oversized item never blocks valid offline edits
+        if (batch.length > 1) {
+          const mid = Math.ceil(batch.length / 2);
+          await pushBatch(batch.slice(0, mid));
+          await pushBatch(batch.slice(mid));
+          return;
+        }
+
+        const singleItem = batch[0];
+        const isPermanentClientError =
+          pushRes.status === 400 ||
+          pushRes.status === 403 ||
+          pushRes.status === 413 ||
+          pushRes.status === 422;
+
+        if (singleItem.table === 'bible_versions' || isPermanentClientError) {
+          await recordRetryOrQuarantine(singleItem, errText, isPermanentClientError);
+          return;
+        }
+
+        // Transient 5xx on single critical item: increment retry counter; after repeated failures let pull still run
+        await recordRetryOrQuarantine(singleItem, errText, false);
+        throw new Error(errText);
       }
 
       if ((pushJson?.applied?.length || 0) > 0) {
         pushedAny = true;
       }
 
-      const processedSyncIds = new Set<string>([
-        ...(pushJson?.applied || []),
-        ...(pushJson?.rejected || []).map(r => r.syncId)
-      ]);
+      const appliedSet = new Set<string>(pushJson?.applied || []);
+      const rejectedMap = new Map<string, string>();
+      for (const r of pushJson?.rejected || []) {
+        rejectedMap.set(r.syncId, r.reason || 'Rejected by server');
+      }
 
-      // Only delete outbox items that were NOT replaced by a newer local write mid-flight
       for (const item of batch) {
-        if (item.id === undefined || !processedSyncIds.has(item.syncId)) continue;
-        const latest = await activeDb.sync_outbox.get(item.id);
-        if (latest && latest.updatedAt === item.updatedAt) {
-          await activeDb.sync_outbox.delete(item.id);
+        if (appliedSet.has(item.syncId)) {
+          await deleteProcessedOutboxItem(item);
+        } else if (rejectedMap.has(item.syncId)) {
+          await activeDb.sync_meta.put({
+            key: 'lastRejectedSyncItem',
+            value: JSON.stringify({
+              table: item.table,
+              syncId: item.syncId,
+              reason: rejectedMap.get(item.syncId),
+              at: new Date().toISOString()
+            })
+          });
+          await deleteProcessedOutboxItem(item);
         }
       }
     };
@@ -287,7 +371,13 @@ async function executeSingleSyncPass(
       await pushBatch(chunk);
     }
     for (const bibleItem of bibleItems) {
-      await pushBatch([bibleItem]);
+      try {
+        await pushBatch([bibleItem]);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : 'Bible upload delayed';
+        if (msg.includes('401')) throw err;
+        deferredPushWarnings.push(msg);
+      }
     }
   }
 
@@ -332,11 +422,54 @@ async function executeSingleSyncPass(
   const hasPendingLocal = (table: SyncTableName, syncId: string) =>
     Boolean(pendingByTable.get(table)?.has(syncId));
 
+  // Fetch any missing or updated shared workspace Bible translations OVER NETWORK BEFORE acquiring remote-sync lock
+  const fetchedRemoteBibles: Array<Record<string, unknown>> = [];
+  if (Array.isArray(pulled.availableBibleVersions) && pulled.availableBibleVersions.length > 0) {
+    const localVersions = await activeDb.bible_versions.toArray();
+    const byAbbr = new Map(localVersions.map(v => [String(v.versionAbbreviation || '').toUpperCase(), v]));
+    const bySyncId = new Map(localVersions.filter(v => v.syncId).map(v => [String(v.syncId), v]));
+
+    for (const meta of pulled.availableBibleVersions) {
+      const abbr = String(meta.versionAbbreviation || '').toUpperCase();
+      if (!abbr || abbr === 'SEED') continue;
+      if (hasPendingLocal('bible_versions', meta.syncId)) continue;
+
+      const local = bySyncId.get(meta.syncId) || byAbbr.get(abbr);
+      const localIsBackup = Boolean(local?.versionName?.toLowerCase().includes('offline backup'));
+      const serverIsFull = !String(meta.versionName || '').toLowerCase().includes('offline backup');
+      const localHasBooks = Boolean(local?.booksData && Object.keys(local.booksData).length > 0);
+      const needsFetch =
+        !local ||
+        !localHasBooks ||
+        (localIsBackup && serverIsFull) ||
+        (Boolean(meta.updatedAt) && (!local.updatedAt || String(meta.updatedAt) > String(local.updatedAt)));
+
+      if (!needsFetch) continue;
+
+      try {
+        const verRes = await fetchWithRetry(`/api/bible-versions/${encodeURIComponent(meta.syncId)}`, {
+          method: 'GET',
+          credentials: 'include',
+          headers: {
+            'X-Requested-With': 'XMLHttpRequest',
+            ...(token ? { Authorization: `Bearer ${token}` } : {})
+          }
+        }, { maxAttempts: 2, baseDelayMs: 500 });
+        const { data: verJson } = await parseJsonSafely<{ version?: Record<string, unknown> }>(verRes);
+        if (verRes.ok && verJson?.version) {
+          fetchedRemoteBibles.push(verJson.version);
+        }
+      } catch {
+        // Non-fatal: individual Bible download retries cleanly on next sync pass
+      }
+    }
+  }
+
   const newRemoteNotices: ChurchNotice[] = [];
   const newRemoteReplies: NoticeReply[] = [];
   const isFullPull = Boolean(pulled.isFullPull ?? !since);
 
-  // 3. Apply pulled records cleanly without re-triggering outbox hooks
+  // 3. Apply pulled records cleanly inside pure IndexedDB block (zero network fetches while locked)
   setApplyingRemoteSync(true);
   try {
     const activeChurchIds = new Set<string>();
@@ -510,17 +643,20 @@ async function executeSingleSyncPass(
       if (!r.deletedAt) activeTransactionIds.add(syncId);
       if (hasPendingLocal('transactions', syncId)) continue;
 
+      const memberSyncId = typeof r.memberSyncId === 'string' && r.memberSyncId ? r.memberSyncId : null;
+      const eventSyncId = typeof r.eventSyncId === 'string' && r.eventSyncId ? r.eventSyncId : null;
+
       let resolvedMemberId: number | null = null;
-      if (r.memberSyncId === 'COLLECTIVE') {
+      if (memberSyncId === 'COLLECTIVE') {
         resolvedMemberId = -1;
-      } else if (typeof r.memberSyncId === 'string' && r.memberSyncId) {
-        const m = await activeDb.members.where('syncId').equals(r.memberSyncId).first();
+      } else if (memberSyncId) {
+        const m = await activeDb.members.where('syncId').equals(memberSyncId).first();
         resolvedMemberId = m?.id ?? null;
       }
 
       let resolvedEventId: number | null = null;
-      if (typeof r.eventSyncId === 'string' && r.eventSyncId) {
-        const ev = await activeDb.events.where('syncId').equals(r.eventSyncId).first();
+      if (eventSyncId) {
+        const ev = await activeDb.events.where('syncId').equals(eventSyncId).first();
         resolvedEventId = ev?.id ?? null;
       }
 
@@ -534,6 +670,8 @@ async function executeSingleSyncPass(
           amount: Number(r.amount || 0),
           eventId: resolvedEventId,
           memberId: resolvedMemberId,
+          eventSyncId,
+          memberSyncId,
           date: String(r.date || ''),
           notes: String(r.notes || ''),
           updatedAt: String(r.updatedAt || '')
@@ -542,15 +680,34 @@ async function executeSingleSyncPass(
       );
     }
 
+    // Repair any local transactions whose parent member or event arrived after the transaction
+    const allLocalTx = await activeDb.transactions.toArray();
+    for (const tx of allLocalTx) {
+      if (tx.id === undefined) continue;
+      let patch: Partial<{ memberId: number | null; eventId: number | null }> | null = null;
+      if (tx.memberSyncId && tx.memberSyncId !== 'COLLECTIVE' && tx.memberId == null) {
+        const m = await activeDb.members.where('syncId').equals(tx.memberSyncId).first();
+        if (m?.id !== undefined) patch = { ...(patch || {}), memberId: m.id };
+      }
+      if (tx.eventSyncId && tx.eventId == null) {
+        const ev = await activeDb.events.where('syncId').equals(tx.eventSyncId).first();
+        if (ev?.id !== undefined) patch = { ...(patch || {}), eventId: ev.id };
+      }
+      if (patch) {
+        await activeDb.transactions.update(tx.id, patch);
+      }
+    }
+
     const activeProgressIds = new Set<string>();
     for (const r of pulled.data.reading_progress || []) {
       const syncId = String(r.syncId);
       if (!r.deletedAt) activeProgressIds.add(syncId);
       if (hasPendingLocal('reading_progress', syncId)) continue;
 
+      const topicSyncId = typeof r.topicSyncId === 'string' ? r.topicSyncId : '';
       let resolvedTopicId = 0;
-      if (typeof r.topicSyncId === 'string' && r.topicSyncId) {
-        const topic = await activeDb.study_topics.where('syncId').equals(r.topicSyncId).first();
+      if (topicSyncId) {
+        const topic = await activeDb.study_topics.where('syncId').equals(topicSyncId).first();
         resolvedTopicId = topic?.id ?? 0;
       }
 
@@ -561,6 +718,7 @@ async function executeSingleSyncPass(
           syncId,
           groupName: String(r.groupName || ''),
           topicId: resolvedTopicId,
+          topicSyncId,
           completedVerses: Array.isArray(r.completedVerses) ? (r.completedVerses as string[]) : [],
           progressPercent: Number(r.progressPercent || 0),
           lastUpdated: String(r.lastUpdated || ''),
@@ -570,89 +728,44 @@ async function executeSingleSyncPass(
       );
     }
 
+    // Apply deleted Bible version tombstones from pull
     for (const r of pulled.data.bible_versions || []) {
       const abbr = String(r.versionAbbreviation || '');
       if (abbr === 'SEED') continue;
       const recordSyncId = String(r.syncId);
       if (hasPendingLocal('bible_versions', recordSyncId)) continue;
-      const existingByAbbr = await activeDb.bible_versions.where('versionAbbreviation').equals(abbr).first();
-      if (existingByAbbr && existingByAbbr.syncId !== recordSyncId && existingByAbbr.id !== undefined) {
-        await activeDb.bible_versions.delete(existingByAbbr.id);
+      if (r.deletedAt) {
+        await upsertBySyncId(activeDb.bible_versions, recordSyncId, {}, String(r.deletedAt));
+      }
+    }
+
+    // Apply fetched full Bible versions cleanly
+    for (const v of fetchedRemoteBibles) {
+      const fetchedAbbr = String(v.versionAbbreviation || '');
+      const fetchedSyncId = String(v.syncId || '');
+      if (!fetchedAbbr || !fetchedSyncId || fetchedAbbr === 'SEED') continue;
+      if (hasPendingLocal('bible_versions', fetchedSyncId)) continue;
+
+      const existingByAbbr = await activeDb.bible_versions.where('versionAbbreviation').equals(fetchedAbbr).toArray();
+      for (const row of existingByAbbr) {
+        if (row.syncId !== fetchedSyncId && row.id !== undefined) {
+          await activeDb.bible_versions.delete(row.id);
+        }
       }
       await upsertBySyncId(
         activeDb.bible_versions,
-        recordSyncId,
+        fetchedSyncId,
         {
-          syncId: recordSyncId,
-          versionId: String(r.versionId || abbr),
-          versionAbbreviation: abbr,
-          versionName: String(r.versionName || ''),
-          language: String(r.language || 'English'),
-          booksData: (r.booksData as Record<string, Record<string, string[]>>) || {},
-          updatedAt: String(r.updatedAt || '')
+          syncId: fetchedSyncId,
+          versionId: String(v.versionId || fetchedAbbr),
+          versionAbbreviation: fetchedAbbr,
+          versionName: String(v.versionName || ''),
+          language: String(v.language || 'English'),
+          booksData: (v.booksData as Record<string, Record<string, string[]>>) || {},
+          updatedAt: String(v.updatedAt || '')
         },
-        (r.deletedAt as string | null) || null
+        null
       );
-    }
-
-    // Reconcile missing or updated shared workspace Bible translations even during incremental syncs
-    if (Array.isArray(pulled.availableBibleVersions) && pulled.availableBibleVersions.length > 0) {
-      const localVersions = await activeDb.bible_versions.toArray();
-      const byAbbr = new Map(localVersions.map(v => [String(v.versionAbbreviation || '').toUpperCase(), v]));
-      const bySyncId = new Map(localVersions.filter(v => v.syncId).map(v => [String(v.syncId), v]));
-
-      for (const meta of pulled.availableBibleVersions) {
-        const abbr = String(meta.versionAbbreviation || '').toUpperCase();
-        if (!abbr || abbr === 'SEED') continue;
-        if (hasPendingLocal('bible_versions', meta.syncId)) continue;
-
-        const local = bySyncId.get(meta.syncId) || byAbbr.get(abbr);
-        const localIsBackup = Boolean(local?.versionName?.toLowerCase().includes('offline backup'));
-        const serverIsFull = !String(meta.versionName || '').toLowerCase().includes('offline backup');
-        const needsFetch =
-          !local ||
-          (localIsBackup && serverIsFull) ||
-          (Boolean(meta.updatedAt) && (!local.updatedAt || String(meta.updatedAt) > String(local.updatedAt)));
-
-        if (!needsFetch) continue;
-
-        try {
-          const verRes = await fetchWithRetry(`/api/bible-versions/${encodeURIComponent(meta.syncId)}`, {
-            method: 'GET',
-            credentials: 'include',
-            headers: {
-              'X-Requested-With': 'XMLHttpRequest',
-              ...(token ? { Authorization: `Bearer ${token}` } : {})
-            }
-          });
-          const { data: verJson } = await parseJsonSafely<{ version?: Record<string, unknown> }>(verRes);
-          if (!verRes.ok || !verJson?.version) continue;
-
-          const v = verJson.version;
-          const fetchedAbbr = String(v.versionAbbreviation || abbr);
-          const fetchedSyncId = String(v.syncId || meta.syncId);
-          const existingByAbbr = await activeDb.bible_versions.where('versionAbbreviation').equals(fetchedAbbr).first();
-          if (existingByAbbr && existingByAbbr.syncId !== fetchedSyncId && existingByAbbr.id !== undefined) {
-            await activeDb.bible_versions.delete(existingByAbbr.id);
-          }
-          await upsertBySyncId(
-            activeDb.bible_versions,
-            fetchedSyncId,
-            {
-              syncId: fetchedSyncId,
-              versionId: String(v.versionId || fetchedAbbr),
-              versionAbbreviation: fetchedAbbr,
-              versionName: String(v.versionName || ''),
-              language: String(v.language || 'English'),
-              booksData: (v.booksData as Record<string, Record<string, string[]>>) || {},
-              updatedAt: String(v.updatedAt || meta.updatedAt || '')
-            },
-            null
-          );
-        } catch {
-          // Will retry smoothly on next sync pass
-        }
-      }
     }
 
     const activeNoticeIds = new Set<string>();
@@ -731,6 +844,11 @@ async function executeSingleSyncPass(
       await reconcileDeletedRowsOnFullPull(activeDb, 'reading_progress', activeProgressIds, pendingByTable);
       await reconcileDeletedRowsOnFullPull(activeDb, 'church_notices', activeNoticeIds, pendingByTable);
       await reconcileDeletedRowsOnFullPull(activeDb, 'notice_replies', activeReplyIds, pendingByTable);
+
+      if (Array.isArray(pulled.availableBibleVersions)) {
+        const activeBibleIds = new Set(pulled.availableBibleVersions.map(v => String(v.syncId)));
+        await reconcileDeletedRowsOnFullPull(activeDb, 'bible_versions', activeBibleIds, pendingByTable);
+      }
     }
   } finally {
     setApplyingRemoteSync(false);
@@ -749,6 +867,14 @@ async function executeSingleSyncPass(
   }
   if (onNewRemoteReplies && newRemoteReplies.length > 0) {
     onNewRemoteReplies(newRemoteReplies, isFullPull);
+  }
+
+  if (deferredPushWarnings.length > 0 && (await activeDb.sync_outbox.count()) > 0) {
+    return {
+      ok: true,
+      serverTime: pulled.serverTime,
+      error: deferredPushWarnings[0]
+    };
   }
 
   return { ok: true, serverTime: pulled.serverTime };

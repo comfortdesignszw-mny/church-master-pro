@@ -17,7 +17,7 @@ const navigation = [
 
 export function Sidebar({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen: (open: boolean) => void }) {
   const location = useLocation();
-  const { tenant, syncState, isLocalSandbox, isOfflineSession } = useAuth();
+  const { tenant, syncState, isLocalSandbox, isOfflineSession, needsServerReauth, syncNow } = useAuth();
   const churchSettings = useLiveQuery(() => db.settings_church.toCollection().last(), [tenant?.id]);
 
   return (
@@ -89,13 +89,31 @@ export function Sidebar({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen: (op
           })}
         </nav>
         <div className="p-3 md:p-4 border-t border-midnight-800">
-          <div className="p-2.5 md:p-3 bg-midnight-950 rounded-lg border border-midnight-800 space-y-1">
+          <button
+            type="button"
+            disabled={isLocalSandbox || syncState.status === 'syncing'}
+            onClick={() => {
+              if (needsServerReauth) {
+                window.dispatchEvent(new CustomEvent('cm-open-reconnect-sync'));
+                return;
+              }
+              void syncNow({ forceFull: true });
+            }}
+            className={cn(
+              "w-full text-left p-2.5 md:p-3 bg-midnight-950 rounded-lg border space-y-1 transition",
+              isLocalSandbox
+                ? "border-midnight-800 cursor-default"
+                : syncState.status === 'error' || needsServerReauth
+                  ? "border-rose-500/35 hover:bg-rose-950/20 cursor-pointer"
+                  : "border-midnight-800 hover:border-midnight-700 cursor-pointer"
+            )}
+          >
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <div className={`w-2 h-2 rounded-full ${
                   isLocalSandbox || isOfflineSession || syncState.status === 'offline'
                     ? 'bg-amber-500'
-                    : syncState.status === 'error'
+                    : syncState.status === 'error' || needsServerReauth
                       ? 'bg-rose-500'
                       : 'bg-emerald-500'
                 }`} />
@@ -105,7 +123,7 @@ export function Sidebar({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen: (op
               </div>
               {isLocalSandbox || isOfflineSession || syncState.status === 'offline' ? (
                 <CloudOff className="w-3 h-3 text-amber-500" />
-              ) : syncState.status === 'error' ? (
+              ) : syncState.status === 'error' || needsServerReauth ? (
                 <AlertCircle className="w-3 h-3 text-rose-400" />
               ) : (
                 <Cloud className="w-3 h-3 text-emerald-400" />
@@ -113,7 +131,11 @@ export function Sidebar({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen: (op
             </div>
             <p
               className={`text-[10px] md:text-xs truncate ${
-                syncState.status === 'error' ? 'text-rose-400' : 'text-slate-400'
+                syncState.status === 'error' || needsServerReauth
+                  ? 'text-rose-300'
+                  : isOfflineSession || syncState.status === 'offline'
+                    ? 'text-amber-300'
+                    : 'text-slate-400'
               }`}
               title={syncState.errorMessage || undefined}
             >
@@ -121,15 +143,21 @@ export function Sidebar({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen: (op
                 ? 'Offline Standalone Mode'
                 : syncState.status === 'syncing'
                   ? 'Syncing workspace...'
-                  : syncState.status === 'error'
-                    ? syncState.errorMessage || 'Sync failed — click Retry'
-                    : syncState.pendingCount > 0
-                      ? `${syncState.pendingCount} pending change(s)`
-                      : syncState.lastSyncedAt
-                        ? 'Workspace Synchronized'
-                        : 'Multi-Tenant Connected'}
+                  : needsServerReauth
+                    ? 'Tap to verify PIN & sync'
+                    : syncState.status === 'error'
+                      ? syncState.errorMessage || 'Sync failed — tap to retry'
+                      : syncState.status === 'offline' || isOfflineSession
+                        ? syncState.pendingCount > 0
+                          ? `Offline (${syncState.pendingCount} queued)`
+                          : 'Offline — saved on device'
+                        : syncState.pendingCount > 0
+                          ? `${syncState.pendingCount} pending change(s)`
+                          : syncState.lastSyncedAt
+                            ? 'Workspace Synchronized'
+                            : 'Multi-Tenant Connected'}
             </p>
-          </div>
+          </button>
         </div>
       </aside>
     </>

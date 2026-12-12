@@ -264,8 +264,12 @@ function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string,
 }
 
 function isHttpsRequest(request: Request): boolean {
-  const proto = request.headers.get('x-forwarded-proto') || '';
-  if (proto.toLowerCase().includes('https')) return true;
+  const proto = (request.headers.get('x-forwarded-proto') || '').toLowerCase();
+  if (proto.includes('https')) return true;
+  const cfVisitor = (request.headers.get('cf-visitor') || '').toLowerCase();
+  if (cfVisitor.includes('"https"')) return true;
+  const origin = (request.headers.get('origin') || request.headers.get('referer') || '').toLowerCase();
+  if (origin.startsWith('https://')) return true;
   try {
     return new URL(request.url).protocol === 'https:';
   } catch {
@@ -1816,10 +1820,11 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
           continue;
         }
 
-        if (op === 'delete') {
-          const deletedAt = updatedAt;
-          switch (table) {
-            case 'members':
+        try {
+          if (op === 'delete') {
+            const deletedAt = updatedAt;
+            switch (table) {
+              case 'members':
               await ctx.db.prepare('UPDATE members SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
               applied.push(syncId);
               break;
@@ -1982,7 +1987,16 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
             applied.push(syncId);
             break;
 
-          case 'settings_church':
+          case 'settings_church': {
+            // Canonicalize to a single settings_church row per tenant
+            await ctx.db
+              .prepare(
+                `UPDATE settings_church SET deleted_at = ?, updated_at = ?
+                 WHERE tenant_id = ? AND sync_id != ? AND deleted_at IS NULL`
+              )
+              .bind(updatedAt, updatedAt, tenantId, syncId)
+              .run();
+
             await ctx.db
               .prepare(
                 `INSERT OR REPLACE INTO settings_church
@@ -2028,6 +2042,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
               .run();
             applied.push(syncId);
             break;
+          }
 
           case 'settings_personal': {
             // Row-level security: non-admins may only write their own personal profile row
@@ -2047,6 +2062,17 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
             const pPhone = String(payload.phone || '');
             const pEmail = String(payload.email || '');
             const pPosition = String(payload.position || '');
+
+            // Canonicalize to a single active personal profile row per user in tenant
+            if (targetUserId) {
+              await ctx.db
+                .prepare(
+                  `UPDATE settings_personal SET deleted_at = ?, updated_at = ?
+                   WHERE tenant_id = ? AND user_id = ? AND sync_id != ? AND deleted_at IS NULL`
+                )
+                .bind(updatedAt, updatedAt, tenantId, targetUserId, syncId)
+                .run();
+            }
 
             await ctx.db
               .prepare(
@@ -2223,8 +2249,8 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
             }
 
             const booksJson = JSON.stringify(incomingBooks);
-            const CHUNK_THRESHOLD = 750000;
-            const CHUNK_SIZE = 500000;
+            const CHUNK_THRESHOLD = 450000;
+            const CHUNK_SIZE = 350000;
 
             await ctx.db
               .prepare('DELETE FROM bible_version_chunks WHERE tenant_id = ? AND version_sync_id = ?')
@@ -2430,6 +2456,11 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
             break;
           }
         }
+        } catch (itemErr: unknown) {
+          const reason = itemErr instanceof Error ? itemErr.message : 'Database write error for sync item';
+          console.warn(`[Sync Push Item Rejected] ${table}:${syncId}:`, reason);
+          rejected.push({ syncId, table, reason: reason.slice(0, 220) });
+        }
       }
 
       if (applied.length > 0) {
@@ -2519,8 +2550,8 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
           'SELECT * FROM reading_progress WHERE tenant_id = ? AND deleted_at IS NULL'
         ),
         queryTable(
-          'SELECT * FROM bible_versions WHERE tenant_id = ? AND updated_at >= ?',
-          'SELECT * FROM bible_versions WHERE tenant_id = ? AND deleted_at IS NULL'
+          'SELECT sync_id, version_id, version_abbreviation, version_name, language, chunk_count, LENGTH(books_json) AS books_len, updated_at, deleted_at FROM bible_versions WHERE tenant_id = ? AND updated_at >= ?',
+          'SELECT sync_id, version_id, version_abbreviation, version_name, language, chunk_count, LENGTH(books_json) AS books_len, updated_at, deleted_at FROM bible_versions WHERE tenant_id = ? AND deleted_at IS NULL'
         ),
         ctx.db
           .prepare('SELECT sync_id, version_id, version_abbreviation, version_name, language, updated_at FROM bible_versions WHERE tenant_id = ? AND deleted_at IS NULL')
@@ -2536,38 +2567,20 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         )
       ]);
 
-      // Reassemble chunked Bible translations stored across bible_version_chunks
-      const assembledBibleVersions = await Promise.all(
-        versionRows.map(async (r) => {
-          const syncId = String(r.sync_id);
-          const chunkCount = Number(r.chunk_count || 0);
-          let booksData: Record<string, Record<string, string[]>> = {};
-
-          if (!r.deleted_at) {
-            if (chunkCount > 0) {
-              const chunksRes = await ctx.db
-                .prepare('SELECT chunk_data FROM bible_version_chunks WHERE tenant_id = ? AND version_sync_id = ? ORDER BY chunk_index ASC')
-                .bind(tenantId, syncId)
-                .all<Record<string, unknown>>();
-              const fullJson = (chunksRes.results || []).map(c => String(c.chunk_data || '')).join('');
-              booksData = safeParseJson<Record<string, Record<string, string[]>>>(fullJson, {});
-            } else {
-              booksData = safeParseJson<Record<string, Record<string, string[]>>>(r.books_json, {});
-            }
-          }
-
-          return {
-            syncId,
-            versionId: String(r.version_id || ''),
-            versionAbbreviation: String(r.version_abbreviation || ''),
-            versionName: String(r.version_name || ''),
-            language: String(r.language || 'English'),
-            booksData,
-            updatedAt: String(r.updated_at),
-            deletedAt: r.deleted_at ? String(r.deleted_at) : null
-          };
-        })
-      );
+      // Keep /api/sync/pull fast & D1-safe: return Bible deletions/small metadata here and let
+      // the client fetch large full Bible scriptures cleanly via /api/bible-versions/:syncId
+      const assembledBibleVersions = versionRows
+        .filter(r => Boolean(r.deleted_at))
+        .map(r => ({
+          syncId: String(r.sync_id),
+          versionId: String(r.version_id || ''),
+          versionAbbreviation: String(r.version_abbreviation || ''),
+          versionName: String(r.version_name || ''),
+          language: String(r.language || 'English'),
+          booksData: {},
+          updatedAt: String(r.updated_at),
+          deletedAt: r.deleted_at ? String(r.deleted_at) : null
+        }));
 
       // Reload latest dbUser after any sync push updates
       const freshDbUser = await ctx.db

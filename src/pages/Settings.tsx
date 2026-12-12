@@ -250,14 +250,15 @@ export function Settings() {
   };
 
   const persistChurchRecord = async (nextData: typeof churchForm) => {
-    const targetSyncId = churchSettings?.syncId || 'primary-church-profile';
+    const existingChurch = churchSettings || (await db.settings_church.toCollection().last());
+    const targetSyncId = existingChurch?.syncId || 'primary-church-profile';
     const recordPayload = {
       ...nextData,
       syncId: targetSyncId,
       updatedAt: new Date().toISOString()
     };
-    if (churchSettings?.id) {
-      await db.settings_church.update(churchSettings.id, recordPayload);
+    if (existingChurch?.id) {
+      await db.settings_church.update(existingChurch.id, recordPayload);
     } else {
       await db.settings_church.put(recordPayload);
     }

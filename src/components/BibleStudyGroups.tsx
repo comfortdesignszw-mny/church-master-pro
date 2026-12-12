@@ -36,61 +36,78 @@ export function BibleStudyGroups() {
     topicId: ""
   });
 
-  // Prepopulate starter seed study topics if database is empty
+  // Prepopulate starter seed study topics only for users with Bible Study write access
   useEffect(() => {
+    if (!permissions.canWriteBibleStudy) return;
     const seedBibleStudy = async () => {
       const existing = await db.study_topics.count();
       if (existing === 0) {
-        const starterTopics: StudyTopic[] = [
+        const now = new Date().toISOString();
+        const starterTopics: Array<StudyTopic & { defaultGroup?: { groupName: string; completedVerses: string[]; progressPercent: number; syncId: string } }> = [
           {
+            syncId: 'starter-topic-grace-salvation',
             title: "Grace and Salvation",
             description: "An offline deep immersion examining redemption, sanctification and the unconditional love of Jesus Christ.",
             category: "Grace",
             verses: ["John 3:16", "Romans 8:28", "Ephesians 2:8", "Ephesians 2:9"],
-            createdAt: new Date().toISOString()
+            createdAt: now,
+            updatedAt: now,
+            defaultGroup: {
+              syncId: 'starter-progress-youth-fellowship',
+              groupName: "Youth Fellowship Study Group",
+              completedVerses: ["John 3:16", "Romans 8:28"],
+              progressPercent: 50
+            }
           },
           {
+            syncId: 'starter-topic-unified-prayer',
             title: "Power of Unified Prayer",
             description: "Studying the apostolic blueprints of communal prayers and gathering together for intercessions.",
             category: "Prayer",
             verses: ["Matthew 18:20", "Acts 2:42", "Philippians 4:6"],
-            createdAt: new Date().toISOString()
+            createdAt: now,
+            updatedAt: now,
+            defaultGroup: {
+              syncId: 'starter-progress-mens-covenant',
+              groupName: "Men's Early Morning Covenant",
+              completedVerses: ["Matthew 18:20"],
+              progressPercent: 33
+            }
           },
           {
+            syncId: 'starter-topic-faith-trials',
             title: "Faith in Dark Times",
             description: "Strengthening spiritual resilience and keeping hope through trials, using the stories of Job and Daniel.",
             category: "Faith",
             verses: ["Hebrews 11:1", "James 1:2", "James 1:3", "Proverbs 3:5"],
-            createdAt: new Date().toISOString()
+            createdAt: now,
+            updatedAt: now
           }
         ];
 
-        for (const topic of starterTopics) {
+        for (const { defaultGroup, ...topic } of starterTopics) {
+          const dup = await db.study_topics.where('syncId').equals(topic.syncId!).first();
+          if (dup) continue;
           const insertedId = await db.study_topics.add(topic);
-          
-          // Add starter group tracks too
-          if (topic.title === "Grace and Salvation") {
-            await db.reading_progress.add({
-              groupName: "Youth Fellowship Study Group",
-              topicId: insertedId!,
-              completedVerses: ["John 3:16", "Romans 8:28"],
-              progressPercent: 50,
-              lastUpdated: new Date().toISOString()
-            });
-          } else if (topic.title === "Power of Unified Prayer") {
-            await db.reading_progress.add({
-              groupName: "Men's Early Morning Covenant",
-              topicId: insertedId!,
-              completedVerses: ["Matthew 18:20"],
-              progressPercent: 33,
-              lastUpdated: new Date().toISOString()
-            });
+          if (defaultGroup && insertedId) {
+            const progDup = await db.reading_progress.where('syncId').equals(defaultGroup.syncId).first();
+            if (!progDup) {
+              await db.reading_progress.add({
+                syncId: defaultGroup.syncId,
+                groupName: defaultGroup.groupName,
+                topicId: insertedId,
+                completedVerses: defaultGroup.completedVerses,
+                progressPercent: defaultGroup.progressPercent,
+                lastUpdated: now,
+                updatedAt: now
+              });
+            }
           }
         }
       }
     };
-    seedBibleStudy();
-  }, []);
+    void seedBibleStudy();
+  }, [permissions.canWriteBibleStudy]);
 
   // Form input additions
   const handleAddVerseRule = () => {
