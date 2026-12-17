@@ -7,6 +7,7 @@ import {
 } from '@/lib/idbRepair';
 import {
   switchActiveDatabase,
+  deleteTenantDatabasePermanently,
   setApplyingRemoteSync,
   setOutboxChangeListener,
   getTenantDatabase,
@@ -38,6 +39,8 @@ export interface WorkspaceUser {
   position?: string;
   isActive: boolean;
   mustChangePin?: boolean;
+  pinLength?: number | null;
+  requiresPinUpgrade?: boolean;
   pinUpdatedAt?: string | null;
   createdAt: string;
   updatedAt?: string;
@@ -118,7 +121,7 @@ export function getAllowedSyncTablesForRole(role: UserRole): SyncTableName[] {
     return ['settings_personal', 'transactions', 'bible_versions', 'notice_replies'];
   }
   if (role === 'welfare_officer') {
-    return ['settings_personal', 'members', 'transactions', 'bible_versions', 'church_notices', 'notice_replies'];
+    return ['settings_personal', 'transactions', 'bible_versions', 'church_notices', 'notice_replies'];
   }
   return ['settings_personal', 'bible_versions', 'notice_replies'];
 }
@@ -213,6 +216,11 @@ export function getRolePermissions(role: UserRole): RolePermissions {
   }
 }
 
+const OFFLINE_ACCESS_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const IDLE_AUTO_LOCK_MS = 5 * 60 * 1000;
+const PIN_NEW_REGEX = /^\d{6,12}$/;
+const PIN_VERIFY_REGEX = /^\d{4,12}$/;
+
 interface OfflineAccountRecord {
   key: string; // `${tenantId}:${username}`
   tenantId: string;
@@ -226,8 +234,18 @@ interface OfflineAccountRecord {
   email?: string;
   position?: string;
   mustChangePin?: boolean;
+  pinLength?: number | null;
   pinVerifier: string; // saltHex:hashHex
+  lastServerContactAt?: string;
   updatedAt: string;
+}
+
+function isOfflineRecordExpired(record: OfflineAccountRecord, nowMs = Date.now()): boolean {
+  const contactIso = record.lastServerContactAt || record.updatedAt;
+  if (!contactIso) return true;
+  const contactMs = Date.parse(contactIso);
+  if (Number.isNaN(contactMs)) return true;
+  return nowMs - contactMs > OFFLINE_ACCESS_MAX_AGE_MS;
 }
 
 class OfflineAuthDatabase extends Dexie {
@@ -296,12 +314,18 @@ const offlineAuthDb = new OfflineAuthDatabase();
 async function upsertOfflineAccountRecord(
   tenantObj: WorkspaceTenant,
   userObj: WorkspaceUser,
-  pinVerifierOverride?: string
+  pinVerifierOverride?: string,
+  options?: { touchedServerContact?: boolean }
 ): Promise<void> {
   const key = `${tenantObj.id}:${userObj.username.toLowerCase()}`;
   const existing = await offlineAuthDb.offline_accounts.get(key);
   const pinVerifier = pinVerifierOverride || existing?.pinVerifier || '';
   if (!pinVerifier) return;
+  const nowIso = new Date().toISOString();
+  const lastServerContactAt =
+    options?.touchedServerContact !== false
+      ? nowIso
+      : existing?.lastServerContactAt || existing?.updatedAt || nowIso;
   await offlineAuthDb.offline_accounts.put({
     key,
     tenantId: tenantObj.id,
@@ -315,8 +339,10 @@ async function upsertOfflineAccountRecord(
     email: userObj.email ?? existing?.email ?? '',
     position: userObj.position ?? existing?.position ?? '',
     mustChangePin: Boolean(userObj.mustChangePin),
+    pinLength: userObj.pinLength !== undefined ? userObj.pinLength : existing?.pinLength ?? null,
     pinVerifier,
-    updatedAt: new Date().toISOString()
+    lastServerContactAt,
+    updatedAt: nowIso
   });
 }
 
@@ -433,8 +459,12 @@ async function clearIndexedDbPersonalProfile(tenantId?: string | null): Promise<
 const KNOWN_WORKSPACES_KEY = 'cm_known_workspaces';
 const ACTIVE_SESSION_KEY = 'cm_active_session';
 
+// Notice: role is intentionally stripped from localStorage persistence so a tampered
+// localStorage payload can never grant elevated UI/sync permissions.
+type StoredSessionUser = Omit<WorkspaceUser, 'role'> & { role?: never };
+
 interface StoredSession {
-  user: WorkspaceUser;
+  user: StoredSessionUser;
   tenant: WorkspaceTenant;
   lastActiveAt: number;
 }
@@ -445,7 +475,29 @@ function loadStoredSession(): StoredSession | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (parsed && parsed.user && parsed.tenant && typeof parsed.lastActiveAt === 'number') {
-      return parsed;
+      const sanitizedUser: StoredSessionUser = {
+        id: String(parsed.user.id || ''),
+        tenantId: String(parsed.user.tenantId || parsed.tenant.id || ''),
+        fullName: String(parsed.user.fullName || ''),
+        username: String(parsed.user.username || ''),
+        profileImage: typeof parsed.user.profileImage === 'string' ? parsed.user.profileImage : '',
+        phone: typeof parsed.user.phone === 'string' ? parsed.user.phone : '',
+        email: typeof parsed.user.email === 'string' ? parsed.user.email : '',
+        position: typeof parsed.user.position === 'string' ? parsed.user.position : '',
+        isActive: parsed.user.isActive !== false,
+        mustChangePin: Boolean(parsed.user.mustChangePin),
+        pinLength: typeof parsed.user.pinLength === 'number' ? parsed.user.pinLength : null,
+        requiresPinUpgrade: Boolean(parsed.user.requiresPinUpgrade),
+        pinUpdatedAt: typeof parsed.user.pinUpdatedAt === 'string' ? parsed.user.pinUpdatedAt : null,
+        createdAt: String(parsed.user.createdAt || new Date().toISOString()),
+        updatedAt: typeof parsed.user.updatedAt === 'string' ? parsed.user.updatedAt : undefined
+      };
+      if (!sanitizedUser.id || !sanitizedUser.username || !parsed.tenant.id) return null;
+      return {
+        user: sanitizedUser,
+        tenant: parsed.tenant,
+        lastActiveAt: parsed.lastActiveAt
+      };
     }
   } catch {
     // safe ignore
@@ -453,20 +505,21 @@ function loadStoredSession(): StoredSession | null {
   return null;
 }
 
-function saveStoredSession(user: WorkspaceUser, tenant: WorkspaceTenant) {
+function saveStoredSession(user: WorkspaceUser, tenant: WorkspaceTenant, lastActiveAtOverride?: number) {
   try {
     const lightTenant: WorkspaceTenant = {
       ...tenant,
       logo: tenant.logo && tenant.logo.length < 140000 ? tenant.logo : ''
     };
-    const lightUser: WorkspaceUser = {
-      ...user,
+    const { role: _omittedRole, ...userWithoutRole } = user;
+    const lightUser: StoredSessionUser = {
+      ...userWithoutRole,
       profileImage: user.profileImage && user.profileImage.length < 140000 ? user.profileImage : ''
     };
     const session: StoredSession = {
       user: lightUser,
       tenant: lightTenant,
-      lastActiveAt: Date.now()
+      lastActiveAt: typeof lastActiveAtOverride === 'number' ? lastActiveAtOverride : Date.now()
     };
     localStorage.setItem(ACTIVE_SESSION_KEY, JSON.stringify(session));
   } catch {
@@ -477,6 +530,50 @@ function saveStoredSession(user: WorkspaceUser, tenant: WorkspaceTenant) {
 function clearStoredSession() {
   try {
     localStorage.removeItem(ACTIVE_SESSION_KEY);
+  } catch {
+    // safe ignore
+  }
+}
+
+function removeKnownWorkspace(tenantId: string): KnownWorkspaceMeta[] {
+  const updated = loadKnownWorkspaces().filter(w => w.tenantId !== tenantId);
+  try {
+    localStorage.setItem(KNOWN_WORKSPACES_KEY, JSON.stringify(updated));
+  } catch {
+    // safe ignore
+  }
+  return updated;
+}
+
+function clearTenantLocalStorageKeys(tenantId: string) {
+  try {
+    const exactKeys = [
+      `cm_notices_seeded_${tenantId}`,
+      `cm_directory_${tenantId}`,
+      `cm_notifications_${tenantId}`,
+      `cm_unified_daily_verse_${tenantId}`,
+      `cm_idle_last_active_${tenantId}`
+    ];
+    for (const k of exactKeys) {
+      localStorage.removeItem(k);
+    }
+    const prefixes = [
+      `event_due_24h_${tenantId}_`,
+      `event_due_today_${tenantId}_`,
+      `birthday_reminded_${tenantId}_`,
+      `bible_study_reminded_${tenantId}_`,
+      `bible_study_pushed_${tenantId}_`
+    ];
+    const keysToDelete: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && prefixes.some(p => k.startsWith(p))) {
+        keysToDelete.push(k);
+      }
+    }
+    for (const k of keysToDelete) {
+      localStorage.removeItem(k);
+    }
   } catch {
     // safe ignore
   }
@@ -568,14 +665,19 @@ interface AuthContextValue {
   isAuthenticated: boolean;
   isOfflineSession: boolean;
   isLocalSandbox: boolean;
+  isIdleLocked: boolean;
+  roleVerifiedFromServer: boolean;
   isSessionExpired: boolean;
   needsServerReauth: boolean;
   markServerReauthNeeded: (needed?: boolean) => void;
   reverifyActiveSession: (pin: string) => Promise<{ ok: boolean; error?: string }>;
-  expiredSessionMeta: { tenantId: string; username: string; fullName: string } | null;
+  unlockIdleSession: (pin: string) => Promise<{ ok: boolean; error?: string }>;
+  lockSessionNow: () => void;
+  expiredSessionMeta: { tenantId: string; username: string; fullName: string; reason?: string } | null;
   knownWorkspaces: KnownWorkspaceMeta[];
   syncState: SyncStatusState;
   getAuthToken: () => string | null;
+  getPendingUnsyncedCount: () => Promise<number>;
   createWorkspace: (params: {
     churchName: string;
     branch: string;
@@ -598,7 +700,9 @@ interface AuthContextValue {
   reauthenticateExpiredSession: (pin: string) => Promise<{ ok: boolean; error?: string }>;
   enterLocalSandbox: () => void;
   logout: () => void;
+  purgeDeviceAndLogout: () => Promise<void>;
   verifyActivePin: (pin: string) => Promise<boolean>;
+  verifyActivePinDetailed: (pin: string) => Promise<{ ok: boolean; error?: string }>;
   changeMyPin: (params: {
     action: 'change' | 'keep';
     currentPin?: string;
@@ -624,14 +728,33 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const stored = loadStoredSession();
+  const isStoredSandbox = Boolean(stored?.tenant?.id === 'LOCAL-SANDBOX');
+  const shouldLockOnReopen = Boolean(
+    stored && !isStoredSandbox && Date.now() - stored.lastActiveAt >= IDLE_AUTO_LOCK_MS
+  );
 
-  const [user, setUser] = useState<WorkspaceUser | null>(() => stored?.user || null);
+  // Boot non-sandbox sessions with 'standard' until server /api/auth/me (or IndexedDB when offline) verifies role.
+  const [user, setUser] = useState<WorkspaceUser | null>(() =>
+    stored
+      ? {
+          ...stored.user,
+          role: isStoredSandbox ? 'admin' : 'standard'
+        }
+      : null
+  );
   const [tenant, setTenant] = useState<WorkspaceTenant | null>(() => stored?.tenant || null);
+  const [roleVerifiedFromServer, setRoleVerifiedFromServer] = useState<boolean>(() => isStoredSandbox);
+  const [isIdleLocked, setIsIdleLocked] = useState<boolean>(() => shouldLockOnReopen);
   const [isSessionExpired, setIsSessionExpired] = useState<boolean>(false);
-  const [expiredSessionMeta, setExpiredSessionMeta] = useState<{ tenantId: string; username: string; fullName: string } | null>(null);
+  const [expiredSessionMeta, setExpiredSessionMeta] = useState<{
+    tenantId: string;
+    username: string;
+    fullName: string;
+    reason?: string;
+  } | null>(null);
 
   const [isOfflineSession, setIsOfflineSession] = useState(false);
-  const [isLocalSandbox, setIsLocalSandbox] = useState(() => Boolean(stored?.tenant?.id === 'LOCAL-SANDBOX'));
+  const [isLocalSandbox, setIsLocalSandbox] = useState(() => isStoredSandbox);
   const [needsServerReauth, setNeedsServerReauth] = useState(false);
   const [knownWorkspaces, setKnownWorkspaces] = useState<KnownWorkspaceMeta[]>(() => loadKnownWorkspaces());
 
@@ -647,6 +770,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   userRef.current = user;
   tenantRef.current = tenant;
 
+  const isIdleLockedRef = useRef(isIdleLocked);
+  isIdleLockedRef.current = isIdleLocked;
+  const lastInteractionRef = useRef<number>(stored?.lastActiveAt || Date.now());
   const needsServerReauthRef = useRef(needsServerReauth);
   needsServerReauthRef.current = needsServerReauth;
   const initialAuthCheckRef = useRef<Promise<void> | null>(null);
@@ -658,7 +784,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setNeedsServerReauth(needed);
   }, []);
 
-  // Initialize active DB, request durable storage, & verify 30-day rolling server session before syncing
+  const lockSessionNow = useCallback(() => {
+    if (tenantRef.current && tenantRef.current.id !== 'LOCAL-SANDBOX') {
+      setIsIdleLocked(true);
+    }
+  }, []);
+
+  // Initialize active DB, request durable storage, enforce 7-day offline expiry, and verify server role/session
   useEffect(() => {
     void ensureDurableDeviceStorage();
     if (!stored) return;
@@ -670,8 +802,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     switchActiveDatabase(stored.tenant.id);
     const activeTenantId = stored.tenant.id;
+    const storedUsername = stored.user.username.toLowerCase();
 
-    // Immediately hydrate pending queue count & lastSyncedAt from IndexedDB
     void (async () => {
       try {
         const targetDb = getTenantDatabase(activeTenantId);
@@ -691,8 +823,53 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     })();
 
+    const applyOfflineRecordOrExpire = async () => {
+      try {
+        const offlineRec = await offlineAuthDb.offline_accounts.get(`${activeTenantId}:${storedUsername}`);
+        if (!offlineRec || isOfflineRecordExpired(offlineRec)) {
+          clearStoredSession();
+          inMemoryBearerToken = null;
+          setExpiredSessionMeta({
+            tenantId: activeTenantId,
+            username: stored.user.username,
+            fullName: stored.user.fullName,
+            reason: 'Offline access has expired after 7 days without connecting to the server. Connect to the internet and sign in again.'
+          });
+          setIsSessionExpired(true);
+          setUser(null);
+          setTenant(null);
+          userRef.current = null;
+          tenantRef.current = null;
+          return false;
+        }
+        const hydratedUser: WorkspaceUser = {
+          id: offlineRec.userId,
+          tenantId: offlineRec.tenantId,
+          fullName: offlineRec.fullName,
+          username: offlineRec.username,
+          role: offlineRec.role,
+          profileImage: offlineRec.profileImage || '',
+          phone: offlineRec.phone || '',
+          email: offlineRec.email || '',
+          position: offlineRec.position || '',
+          mustChangePin: Boolean(offlineRec.mustChangePin),
+          pinLength: offlineRec.pinLength ?? null,
+          requiresPinUpgrade: offlineRec.pinLength !== undefined && offlineRec.pinLength !== null && offlineRec.pinLength < 6,
+          isActive: true,
+          createdAt: offlineRec.updatedAt
+        };
+        setIsOfflineSession(true);
+        setRoleVerifiedFromServer(false);
+        setUser(hydratedUser);
+        userRef.current = hydratedUser;
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
     if (!navigator.onLine) {
-      setIsOfflineSession(true);
+      void applyOfflineRecordOrExpire();
       return;
     }
 
@@ -707,39 +884,44 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           }
         }, { maxAttempts: 3, baseDelayMs: 500 });
 
-        if (res.status === 401) {
+        if (res.status === 401 || res.status === 403) {
           inMemoryBearerToken = null;
           setNeedsServerReauth(true);
+          setRoleVerifiedFromServer(false);
           setSyncState(prev => ({
             ...prev,
             status: 'error',
-            errorMessage: 'Tap to verify your 4-digit PIN and resume cloud sync.'
+            errorMessage: 'Tap to verify your PIN and resume cloud sync.'
           }));
           return;
         }
-        if (!res.ok) return;
+        if (!res.ok) {
+          return;
+        }
 
         const { data } = await parseResponseJson(res);
         if (data?.token && data?.user && data?.tenant) {
           inMemoryBearerToken = data.token;
           setNeedsServerReauth(false);
           setIsOfflineSession(false);
+          setRoleVerifiedFromServer(true);
           setUser(data.user);
           setTenant(data.tenant);
           userRef.current = data.user;
           tenantRef.current = data.tenant;
-          saveStoredSession(data.user, data.tenant);
-          void upsertOfflineAccountRecord(data.tenant, data.user);
+          saveStoredSession(data.user, data.tenant, lastInteractionRef.current);
+          void upsertOfflineAccountRecord(data.tenant, data.user, undefined, { touchedServerContact: true });
           void isolateIndexedDbPersonalProfile(data.tenant.id, data.user);
           shouldSyncAfterAuth = true;
         }
       } catch {
-        // Preserve cached session while offline or during transient network issues
+        // Network error only: enforce 7-day offline expiry and hydrate from IndexedDB (not localStorage role)
+        await applyOfflineRecordOrExpire();
       } finally {
         if (initialAuthCheckRef.current === authPromise) {
           initialAuthCheckRef.current = null;
         }
-        if (shouldSyncAfterAuth) {
+        if (shouldSyncAfterAuth && !isIdleLockedRef.current) {
           setTimeout(() => {
             void syncNow({ forceFull: true });
           }, 25);
@@ -750,25 +932,48 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     initialAuthCheckRef.current = authPromise;
   }, []);
 
-  // Continuously update lastActiveAt on user actions / visibility changes
+  // Track genuine user interaction & auto-lock after 5 minutes of inactivity
   useEffect(() => {
     const updateActivity = () => {
-      if (userRef.current && tenantRef.current) {
-        saveStoredSession(userRef.current, tenantRef.current);
+      if (isIdleLockedRef.current) return;
+      const activeUser = userRef.current;
+      const activeTenant = tenantRef.current;
+      if (!activeUser || !activeTenant) return;
+      const now = Date.now();
+      // Check if waking up after sleeping past 5 min before recording activity
+      if (activeTenant.id !== 'LOCAL-SANDBOX' && now - lastInteractionRef.current >= IDLE_AUTO_LOCK_MS) {
+        setIsIdleLocked(true);
+        return;
+      }
+      lastInteractionRef.current = now;
+      saveStoredSession(activeUser, activeTenant, now);
+    };
+
+    const handleVisibilityActivity = () => {
+      if (!document.hidden) {
+        const activeTenant = tenantRef.current;
+        if (activeTenant && activeTenant.id !== 'LOCAL-SANDBOX' && Date.now() - lastInteractionRef.current >= IDLE_AUTO_LOCK_MS) {
+          setIsIdleLocked(true);
+          return;
+        }
+        updateActivity();
       }
     };
-    const handleVisibilityActivity = () => {
-      if (!document.hidden) updateActivity();
-    };
 
-    window.addEventListener('mousemove', updateActivity);
+    window.addEventListener('mousemove', updateActivity, { passive: true });
     window.addEventListener('keydown', updateActivity);
     window.addEventListener('click', updateActivity);
-    window.addEventListener('scroll', updateActivity);
-    window.addEventListener('touchstart', updateActivity);
+    window.addEventListener('scroll', updateActivity, { passive: true });
+    window.addEventListener('touchstart', updateActivity, { passive: true });
     document.addEventListener('visibilitychange', handleVisibilityActivity);
 
-    const interval = setInterval(updateActivity, 30000);
+    const idleCheckInterval = setInterval(() => {
+      const activeTenant = tenantRef.current;
+      if (!activeTenant || activeTenant.id === 'LOCAL-SANDBOX' || isIdleLockedRef.current) return;
+      if (Date.now() - lastInteractionRef.current >= IDLE_AUTO_LOCK_MS) {
+        setIsIdleLocked(true);
+      }
+    }, 5000);
 
     return () => {
       window.removeEventListener('mousemove', updateActivity);
@@ -777,11 +982,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       window.removeEventListener('scroll', updateActivity);
       window.removeEventListener('touchstart', updateActivity);
       document.removeEventListener('visibilitychange', handleVisibilityActivity);
-      clearInterval(interval);
+      clearInterval(idleCheckInterval);
     };
   }, []);
 
   const getAuthToken = useCallback(() => inMemoryBearerToken, []);
+
+  const getPendingUnsyncedCount = useCallback(async () => {
+    try {
+      const activeTenant = tenantRef.current;
+      const targetDb = getTenantDatabase(
+        activeTenant && activeTenant.id !== 'LOCAL-SANDBOX' ? activeTenant.id : null
+      );
+      return await targetDb.sync_outbox.count();
+    } catch {
+      return 0;
+    }
+  }, []);
 
   const refreshPendingCount = useCallback(async (tenantId?: string | null) => {
     try {
@@ -896,12 +1113,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       onNewRemoteNotices: handleNewRemoteNotices,
       onNewRemoteReplies: handleNewRemoteReplies,
       onServerProfileUpdate: (serverTenant, serverUser) => {
+        setRoleVerifiedFromServer(true);
         setTenant(serverTenant);
         setUser(serverUser);
         tenantRef.current = serverTenant;
         userRef.current = serverUser;
-        saveStoredSession(serverUser, serverTenant);
-        void upsertOfflineAccountRecord(serverTenant, serverUser);
+        saveStoredSession(serverUser, serverTenant, lastInteractionRef.current);
+        void upsertOfflineAccountRecord(serverTenant, serverUser, undefined, { touchedServerContact: true });
         void isolateIndexedDbPersonalProfile(serverTenant.id, serverUser);
         setKnownWorkspaces(
           saveKnownWorkspace({
@@ -939,7 +1157,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         lastSyncedAt: prev.lastSyncedAt,
         pendingCount: res.pendingCount,
         errorMessage: isAuthError
-          ? 'Tap to verify your 4-digit PIN and resume cloud sync.'
+          ? 'Tap to verify your PIN and resume cloud sync.'
           : res.error || 'Sync failed'
       }));
     }
@@ -1054,6 +1272,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [tenant?.id, needsServerReauth, syncNow]);
 
   const createWorkspace: AuthContextValue['createWorkspace'] = async (params) => {
+    if (!PIN_NEW_REGEX.test(params.pin.trim())) {
+      return { ok: false, error: 'Administrator PIN must be 6 to 12 numeric digits.' };
+    }
     if (!navigator.onLine) {
       return { ok: false, error: 'Internet connection is required to register a new Church Workspace on the cloud server.' };
     }
@@ -1073,7 +1294,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           venue: params.venue,
           fullName: params.fullName,
           username: params.username,
-          pin: params.pin,
+          pin: params.pin.trim(),
           customTenantId: params.customTenantId
         })
       });
@@ -1088,11 +1309,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       inMemoryBearerToken = data.token;
       setNeedsServerReauth(false);
+      setRoleVerifiedFromServer(true);
       const createdTenant = data.tenant as WorkspaceTenant;
       const createdUser = data.user as WorkspaceUser;
 
-      const pinVerifier = await createOfflinePinVerifier(params.pin);
-      await upsertOfflineAccountRecord(createdTenant, createdUser, pinVerifier);
+      const pinVerifier = await createOfflinePinVerifier(params.pin.trim());
+      await upsertOfflineAccountRecord(createdTenant, createdUser, pinVerifier, { touchedServerContact: true });
 
       switchActiveDatabase(createdTenant.id);
       await isolateIndexedDbPersonalProfile(createdTenant.id, createdUser);
@@ -1110,6 +1332,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         })
       );
 
+      lastInteractionRef.current = Date.now();
+      setIsIdleLocked(false);
       setIsLocalSandbox(false);
       setIsOfflineSession(false);
       setIsSessionExpired(false);
@@ -1118,7 +1342,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setUser(createdUser);
       tenantRef.current = createdTenant;
       userRef.current = createdUser;
-      saveStoredSession(createdUser, createdTenant);
+      saveStoredSession(createdUser, createdTenant, lastInteractionRef.current);
 
       await syncNow();
       return { ok: true };
@@ -1133,13 +1357,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const cleanUsername = username.trim().toLowerCase();
     const cleanPin = pin.trim();
 
-    if (!cleanUsername || !/^\d{4}$/.test(cleanPin)) {
-      return { ok: false, error: 'Please enter a valid username and 4-digit PIN.' };
+    if (!cleanUsername || !PIN_VERIFY_REGEX.test(cleanPin)) {
+      return { ok: false, error: 'Please enter a valid username and secret PIN (at least 6 digits, or 4 digits for legacy accounts).' };
     }
 
     if (navigator.onLine) {
+      let res: Response;
       try {
-        const res = await fetchWithRetry('/api/auth/login', {
+        res = await fetchWithRetry('/api/auth/login', {
           method: 'POST',
           credentials: 'include',
           headers: {
@@ -1153,19 +1378,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             pin: cleanPin
           })
         });
+      } catch {
+        // Pure network failure (e.g. fetch threw): allow offline fallback check below
+        res = null as unknown as Response;
+      }
 
-        const { data, isJson } = await parseResponseJson(res);
+      if (res) {
+        // Any HTTP response (200, 401, 403, 429, 500, 503...) MUST NOT fall back to offline verification.
+        const { data } = await parseResponseJson(res);
         if (!res.ok) {
-          if (res.status >= 500 && !isJson) {
-            throw new Error(`Server temporarily unavailable (${res.status})`);
-          }
           return {
             ok: false,
             error:
               data?.error ||
               (res.status === 401
-                ? 'Invalid username, church name, or 4-digit PIN.'
-                : `Authentication failed (HTTP ${res.status})`),
+                ? 'Invalid username, church name, or PIN.'
+                : res.status === 429
+                  ? 'Too many sign-in attempts. Please wait and try again later.'
+                  : `Authentication failed (HTTP ${res.status}).`),
             requiresChurchName: Boolean(data?.requiresChurchName)
           };
         }
@@ -1175,11 +1405,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
         inMemoryBearerToken = data.token;
         setNeedsServerReauth(false);
+        setRoleVerifiedFromServer(true);
         const loggedTenant = data.tenant as WorkspaceTenant;
         const loggedUser = data.user as WorkspaceUser;
 
         const pinVerifier = await createOfflinePinVerifier(cleanPin);
-        await upsertOfflineAccountRecord(loggedTenant, loggedUser, pinVerifier);
+        await upsertOfflineAccountRecord(loggedTenant, loggedUser, pinVerifier, { touchedServerContact: true });
 
         switchActiveDatabase(loggedTenant.id);
         await isolateIndexedDbPersonalProfile(loggedTenant.id, loggedUser);
@@ -1192,6 +1423,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           })
         );
 
+        lastInteractionRef.current = Date.now();
+        setIsIdleLocked(false);
         setIsLocalSandbox(false);
         setIsOfflineSession(false);
         setIsSessionExpired(false);
@@ -1200,16 +1433,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setUser(loggedUser);
         tenantRef.current = loggedTenant;
         userRef.current = loggedUser;
-        saveStoredSession(loggedUser, loggedTenant);
+        saveStoredSession(loggedUser, loggedTenant, lastInteractionRef.current);
 
         await syncNow({ forceFull: true });
         return { ok: true };
-      } catch {
-        // Fall through to offline check
       }
     }
 
-    // Offline authentication fallback: match by explicit tenantId, Church Name, or auto-detect via username + PIN
+    // Offline authentication fallback (triggered ONLY when navigator is offline or network fetch failed)
     let candidateOfflineAccounts = await offlineAuthDb.offline_accounts
       .where('username')
       .equals(cleanUsername)
@@ -1241,15 +1472,23 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       };
     }
 
+    const activeOfflineCandidates = candidateOfflineAccounts.filter((rec) => !isOfflineRecordExpired(rec));
+    if (activeOfflineCandidates.length === 0) {
+      return {
+        ok: false,
+        error: 'Offline access expired after 7 days without contacting the server. Connect to the internet to sign in again.'
+      };
+    }
+
     const verifiedOffline: OfflineAccountRecord[] = [];
-    for (const rec of candidateOfflineAccounts) {
+    for (const rec of activeOfflineCandidates) {
       if (await verifyOfflinePinVerifier(cleanPin, rec.pinVerifier)) {
         verifiedOffline.push(rec);
       }
     }
 
     if (verifiedOffline.length === 0) {
-      return { ok: false, error: 'Invalid 4-digit PIN.' };
+      return { ok: false, error: 'Invalid secret PIN.' };
     }
 
     if (verifiedOffline.length > 1) {
@@ -1291,12 +1530,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       email: offlineRecord.email || '',
       position: offlineRecord.position || '',
       mustChangePin: Boolean(offlineRecord.mustChangePin),
+      pinLength: offlineRecord.pinLength ?? null,
+      requiresPinUpgrade: offlineRecord.pinLength !== undefined && offlineRecord.pinLength !== null && offlineRecord.pinLength < 6,
       isActive: true,
       createdAt: offlineRecord.updatedAt
     };
 
     await isolateIndexedDbPersonalProfile(offlineRecord.tenantId, offlineUser);
 
+    lastInteractionRef.current = Date.now();
+    setIsIdleLocked(false);
+    setRoleVerifiedFromServer(false);
     setIsLocalSandbox(false);
     setIsOfflineSession(true);
     setIsSessionExpired(false);
@@ -1305,7 +1549,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(offlineUser);
     tenantRef.current = offlineTenant;
     userRef.current = offlineUser;
-    saveStoredSession(offlineUser, offlineTenant);
+    saveStoredSession(offlineUser, offlineTenant, lastInteractionRef.current);
     setSyncState(prev => ({ ...prev, status: 'offline' }));
     await refreshPendingCount(offlineRecord.tenantId);
 
@@ -1316,12 +1560,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (!expiredSessionMeta) {
       return { ok: false, error: 'No expired session found.' };
     }
-    const result = await loginToWorkspace({
+    return loginToWorkspace({
       tenantId: expiredSessionMeta.tenantId,
       username: expiredSessionMeta.username,
       pin
     });
-    return result;
   };
 
   const reverifyActiveSession: AuthContextValue['reverifyActiveSession'] = async (pin) => {
@@ -1344,6 +1587,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const enterLocalSandbox = useCallback(() => {
     inMemoryBearerToken = null;
     switchActiveDatabase(null);
+    lastInteractionRef.current = Date.now();
+    setIsIdleLocked(false);
+    setRoleVerifiedFromServer(true);
     setIsLocalSandbox(true);
     setIsOfflineSession(true);
     setIsSessionExpired(false);
@@ -1373,7 +1619,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUser(sandboxUser);
     tenantRef.current = sandboxTenant;
     userRef.current = sandboxUser;
-    saveStoredSession(sandboxUser, sandboxTenant);
+    saveStoredSession(sandboxUser, sandboxTenant, lastInteractionRef.current);
     setSyncState({ status: 'offline', lastSyncedAt: null, pendingCount: 0, errorMessage: null });
   }, []);
 
@@ -1389,6 +1635,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }).catch(() => {});
     setUser(null);
     setTenant(null);
+    setIsIdleLocked(false);
+    setRoleVerifiedFromServer(false);
     setIsOfflineSession(false);
     setIsLocalSandbox(false);
     setNeedsServerReauth(false);
@@ -1399,15 +1647,82 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setSyncState({ status: 'idle', lastSyncedAt: null, pendingCount: 0, errorMessage: null });
   }, []);
 
-  const verifyActivePin = useCallback(async (pin: string): Promise<boolean> => {
+  const purgeDeviceAndLogout = useCallback(async () => {
+    const activeTenantId = tenantRef.current?.id;
+    inMemoryBearerToken = null;
+    clearStoredSession();
+
+    try {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' }
+      });
+    } catch {
+      // safe ignore
+    }
+
+    if (activeTenantId && activeTenantId !== 'LOCAL-SANDBOX') {
+      try {
+        await deleteTenantDatabasePermanently(activeTenantId);
+      } catch {
+        // safe ignore
+      }
+      try {
+        const offlineRows = await offlineAuthDb.offline_accounts
+          .where('tenantId')
+          .equals(activeTenantId)
+          .toArray();
+        for (const rec of offlineRows) {
+          await offlineAuthDb.offline_accounts.delete(rec.key);
+        }
+      } catch {
+        // safe ignore
+      }
+      setKnownWorkspaces(removeKnownWorkspace(activeTenantId));
+      clearTenantLocalStorageKeys(activeTenantId);
+    } else {
+      try {
+        await deleteTenantDatabasePermanently(null);
+      } catch {
+        // safe ignore
+      }
+      clearTenantLocalStorageKeys('local');
+    }
+
+    setUser(null);
+    setTenant(null);
+    setIsIdleLocked(false);
+    setRoleVerifiedFromServer(false);
+    setIsOfflineSession(false);
+    setIsLocalSandbox(false);
+    setNeedsServerReauth(false);
+    setIsSessionExpired(false);
+    setExpiredSessionMeta(null);
+    userRef.current = null;
+    tenantRef.current = null;
+    setSyncState({ status: 'idle', lastSyncedAt: null, pendingCount: 0, errorMessage: null });
+  }, []);
+
+  const verifyActivePinDetailed = useCallback(async (pin: string): Promise<{ ok: boolean; error?: string }> => {
     const activeUser = userRef.current;
     const activeTenant = tenantRef.current;
-    if (!activeUser || !activeTenant) return false;
-    if (!/^\d{4}$/.test(pin)) return false;
+    const cleanPin = pin.trim();
+    if (!activeUser || !activeTenant) {
+      return { ok: false, error: 'No active account found.' };
+    }
+    if (!PIN_VERIFY_REGEX.test(cleanPin)) {
+      return { ok: false, error: 'Enter your secret PIN (6–12 digits, or 4 digits for legacy accounts).' };
+    }
+
+    if (activeTenant.id === 'LOCAL-SANDBOX') {
+      return { ok: true };
+    }
 
     if (navigator.onLine) {
+      let res: Response | null = null;
       try {
-        const res = await fetchWithRetry('/api/auth/verify-pin', {
+        res = await fetchWithRetry('/api/auth/verify-pin', {
           method: 'POST',
           credentials: 'include',
           headers: {
@@ -1415,21 +1730,114 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             'X-Requested-With': 'XMLHttpRequest',
             ...(inMemoryBearerToken ? { Authorization: `Bearer ${inMemoryBearerToken}` } : {})
           },
-          body: JSON.stringify({ pin })
+          body: JSON.stringify({ pin: cleanPin })
         }, { maxAttempts: 3, baseDelayMs: 450 });
-        if (res.ok) return true;
-        if (res.status === 401) return false;
       } catch {
-        // Fallback to offline verifier
+        // Pure network failure: allow offline verification below
+        res = null;
+      }
+
+      if (res) {
+        const { data } = await parseResponseJson(res);
+        // Any HTTP response MUST NOT fall back to offline verification.
+        if (res.ok) {
+          if (data?.user && data?.tenant) {
+            setRoleVerifiedFromServer(true);
+            setUser(data.user);
+            setTenant(data.tenant);
+            userRef.current = data.user;
+            tenantRef.current = data.tenant;
+            const verifier = await createOfflinePinVerifier(cleanPin);
+            await upsertOfflineAccountRecord(data.tenant, data.user, verifier, { touchedServerContact: true });
+            saveStoredSession(data.user, data.tenant, Date.now());
+          } else {
+            const verifier = await createOfflinePinVerifier(cleanPin);
+            await upsertOfflineAccountRecord(activeTenant, activeUser, verifier, { touchedServerContact: true });
+          }
+          setIsOfflineSession(false);
+          setNeedsServerReauth(false);
+          return { ok: true };
+        }
+        // If bearer/cookie expired while server responded 401 on verify-pin, try /api/auth/login strictly online
+        if (res.status === 401) {
+          return { ok: false, error: data?.error || 'Incorrect PIN.' };
+        }
+        return {
+          ok: false,
+          error:
+            data?.error ||
+            (res.status === 429
+              ? 'Too many PIN verification attempts. Please wait and try again.'
+              : `Verification failed (HTTP ${res.status}).`)
+        };
       }
     }
 
-    const offlineRecord = await offlineAuthDb.offline_accounts.get(`${activeTenant.id}:${activeUser.username}`);
-    if (offlineRecord) {
-      return verifyOfflinePinVerifier(pin, offlineRecord.pinVerifier);
+    // Offline fallback ONLY on network failure / offline device, respecting 7-day offline expiry
+    const offlineRecord = await offlineAuthDb.offline_accounts.get(
+      `${activeTenant.id}:${activeUser.username.toLowerCase()}`
+    );
+    if (!offlineRecord) {
+      return { ok: false, error: 'Offline PIN profile not found. Please connect to the internet to verify.' };
     }
-    return false;
+    if (isOfflineRecordExpired(offlineRecord)) {
+      return {
+        ok: false,
+        error: 'Offline access expired after 7 days without contacting the server. Connect online to verify.'
+      };
+    }
+    const matched = await verifyOfflinePinVerifier(cleanPin, offlineRecord.pinVerifier);
+    if (!matched) {
+      return { ok: false, error: 'Incorrect PIN.' };
+    }
+    return { ok: true };
   }, []);
+
+  const verifyActivePin = useCallback(async (pin: string): Promise<boolean> => {
+    const res = await verifyActivePinDetailed(pin);
+    return res.ok;
+  }, [verifyActivePinDetailed]);
+
+  const unlockIdleSession: AuthContextValue['unlockIdleSession'] = useCallback(async (pin: string) => {
+    const activeUser = userRef.current;
+    const activeTenant = tenantRef.current;
+    if (!activeUser || !activeTenant) {
+      return { ok: false, error: 'No active workspace session.' };
+    }
+
+    // First verify against server (or login if bearer expired), falling back offline ONLY on network failure
+    if (navigator.onLine) {
+      if (inMemoryBearerToken) {
+        const res = await verifyActivePinDetailed(pin);
+        if (res.ok) {
+          lastInteractionRef.current = Date.now();
+          saveStoredSession(userRef.current || activeUser, tenantRef.current || activeTenant, lastInteractionRef.current);
+          setIsIdleLocked(false);
+          return { ok: true };
+        }
+        return res;
+      }
+      // No in-memory token after tab reopen: authenticate directly with server or offline network fallback
+      const loginRes = await loginToWorkspace({
+        tenantId: activeTenant.id,
+        username: activeUser.username,
+        pin
+      });
+      if (loginRes.ok) {
+        lastInteractionRef.current = Date.now();
+        setIsIdleLocked(false);
+      }
+      return loginRes;
+    }
+
+    const offlineCheck = await verifyActivePinDetailed(pin);
+    if (offlineCheck.ok) {
+      lastInteractionRef.current = Date.now();
+      saveStoredSession(activeUser, activeTenant, lastInteractionRef.current);
+      setIsIdleLocked(false);
+    }
+    return offlineCheck;
+  }, [verifyActivePinDetailed]);
 
   const firstTimePinReset: AuthContextValue['firstTimePinReset'] = useCallback(async ({
     tenantId,
@@ -1444,11 +1852,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const cleanCurrentPin = currentPin.trim();
     const cleanNewPin = newPin.trim();
 
-    if (!cleanUsername || !/^\d{4}$/.test(cleanCurrentPin)) {
-      return { ok: false, error: 'Please enter a valid username and your current 4-digit PIN.' };
+    if (!cleanUsername || !PIN_VERIFY_REGEX.test(cleanCurrentPin)) {
+      return { ok: false, error: 'Please enter a valid username and your current PIN.' };
     }
-    if (!/^\d{4}$/.test(cleanNewPin)) {
-      return { ok: false, error: 'New PIN must be exactly 4 numeric digits.' };
+    if (!PIN_NEW_REGEX.test(cleanNewPin)) {
+      return { ok: false, error: 'New PIN must be 6 to 12 numeric digits.' };
     }
     if (!navigator.onLine) {
       return { ok: false, error: 'Internet connection is required to persist your PIN reset to the server.' };
@@ -1490,11 +1898,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       inMemoryBearerToken = data.token;
       setNeedsServerReauth(false);
+      setRoleVerifiedFromServer(true);
       const updatedTenant = data.tenant as WorkspaceTenant;
       const updatedUser = data.user as WorkspaceUser;
 
       const pinVerifier = await createOfflinePinVerifier(cleanNewPin);
-      await upsertOfflineAccountRecord(updatedTenant, updatedUser, pinVerifier);
+      await upsertOfflineAccountRecord(updatedTenant, updatedUser, pinVerifier, { touchedServerContact: true });
 
       switchActiveDatabase(updatedTenant.id);
       await isolateIndexedDbPersonalProfile(updatedTenant.id, updatedUser);
@@ -1507,6 +1916,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         })
       );
 
+      lastInteractionRef.current = Date.now();
+      setIsIdleLocked(false);
       setIsLocalSandbox(false);
       setIsOfflineSession(false);
       setIsSessionExpired(false);
@@ -1515,7 +1926,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setUser(updatedUser);
       tenantRef.current = updatedTenant;
       userRef.current = updatedUser;
-      saveStoredSession(updatedUser, updatedTenant);
+      saveStoredSession(updatedUser, updatedTenant, lastInteractionRef.current);
 
       await syncNow({ forceFull: true });
       return { ok: true };
@@ -1530,8 +1941,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (!activeUser || !activeTenant) {
       return { ok: false, error: 'No active session found.' };
     }
-    if (action === 'change' && !/^\d{4}$/.test(newPin || '')) {
-      return { ok: false, error: 'New PIN must be exactly 4 numeric digits.' };
+    if (action === 'change' && !PIN_NEW_REGEX.test((newPin || '').trim())) {
+      return { ok: false, error: 'New PIN must be 6 to 12 numeric digits.' };
     }
     if (!navigator.onLine) {
       return { ok: false, error: 'Internet connection is required to update your server-synced PIN.' };
@@ -1546,18 +1957,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           'X-Requested-With': 'XMLHttpRequest',
           ...(inMemoryBearerToken ? { Authorization: `Bearer ${inMemoryBearerToken}` } : {})
         },
-        body: JSON.stringify({ action, currentPin, newPin })
+        body: JSON.stringify({ action, currentPin: currentPin?.trim(), newPin: newPin?.trim() })
       }, { maxAttempts: 4, baseDelayMs: 650 });
 
       const { data } = await parseResponseJson(res);
       if (!res.ok) {
-        // If session token/cookie expired, recover automatically if currentPin was provided
-        if (res.status === 401 && action === 'change' && currentPin && /^\d{4}$/.test(currentPin) && newPin) {
+        if (res.status === 401 && action === 'change' && currentPin && PIN_VERIFY_REGEX.test(currentPin.trim()) && newPin) {
           const recovered = await firstTimePinReset({
             tenantId: activeTenant.id,
             username: activeUser.username,
-            currentPin,
-            newPin
+            currentPin: currentPin.trim(),
+            newPin: newPin.trim()
           });
           if (recovered.ok) return { ok: true };
           return { ok: false, error: recovered.error || 'Could not verify current PIN.' };
@@ -1567,7 +1977,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           return {
             ok: false,
             needsReauth: true,
-            error: data?.error || 'Session verification expired. Enter your current 4-digit PIN below to complete your PIN reset.'
+            error: data?.error || 'Session verification expired. Enter your current PIN below to complete your PIN reset.'
           };
         }
         return {
@@ -1584,18 +1994,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         inMemoryBearerToken = data.token;
       }
       setNeedsServerReauth(false);
+      setRoleVerifiedFromServer(true);
       const updatedUser = (data?.user || { ...activeUser, mustChangePin: false }) as WorkspaceUser;
 
       if (action === 'change' && newPin) {
-        const pinVerifier = await createOfflinePinVerifier(newPin);
-        await upsertOfflineAccountRecord(activeTenant, updatedUser, pinVerifier);
+        const pinVerifier = await createOfflinePinVerifier(newPin.trim());
+        await upsertOfflineAccountRecord(activeTenant, updatedUser, pinVerifier, { touchedServerContact: true });
       } else {
-        await upsertOfflineAccountRecord(activeTenant, updatedUser);
+        await upsertOfflineAccountRecord(activeTenant, updatedUser, undefined, { touchedServerContact: true });
       }
 
       setUser(updatedUser);
       userRef.current = updatedUser;
-      saveStoredSession(updatedUser, activeTenant);
+      saveStoredSession(updatedUser, activeTenant, lastInteractionRef.current);
       return { ok: true };
     } catch (err: any) {
       return { ok: false, error: err?.message || 'Network error updating PIN.' };
@@ -1608,8 +2019,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const next = { ...prev, ...partial };
       userRef.current = next;
       if (tenantRef.current) {
-        saveStoredSession(next, tenantRef.current);
-        void upsertOfflineAccountRecord(tenantRef.current, next);
+        saveStoredSession(next, tenantRef.current, lastInteractionRef.current);
+        void upsertOfflineAccountRecord(tenantRef.current, next, undefined, { touchedServerContact: false });
       }
       return next;
     });
@@ -1621,7 +2032,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const next = { ...prev, ...partial };
       tenantRef.current = next;
       if (userRef.current) {
-        saveStoredSession(userRef.current, next);
+        saveStoredSession(userRef.current, next, lastInteractionRef.current);
       }
       return next;
     });
@@ -1634,9 +2045,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       if (options?.freshToken) {
         inMemoryBearerToken = options.freshToken;
       }
+      setRoleVerifiedFromServer(true);
       setUser(updatedUser);
       userRef.current = updatedUser;
-      saveStoredSession(updatedUser, activeTenant);
+      saveStoredSession(updatedUser, activeTenant, lastInteractionRef.current);
 
       await updateCachedOfflineAccountMetadata(activeTenant.id, {
         userId: updatedUser.id,
@@ -1650,9 +2062,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         mustChangePin: updatedUser.mustChangePin
       });
 
-      if (options?.newPin && /^\d{4}$/.test(options.newPin)) {
-        const pinVerifier = await createOfflinePinVerifier(options.newPin);
-        await upsertOfflineAccountRecord(activeTenant, updatedUser, pinVerifier);
+      if (options?.newPin && PIN_NEW_REGEX.test(options.newPin.trim())) {
+        const pinVerifier = await createOfflinePinVerifier(options.newPin.trim());
+        await upsertOfflineAccountRecord(activeTenant, updatedUser, pinVerifier, { touchedServerContact: true });
       }
 
       await isolateIndexedDbPersonalProfile(activeTenant.id, updatedUser);
@@ -1679,20 +2091,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         isAuthenticated: Boolean(user && tenant && !isSessionExpired),
         isOfflineSession,
         isLocalSandbox,
+        isIdleLocked,
+        roleVerifiedFromServer,
         isSessionExpired,
         needsServerReauth,
         markServerReauthNeeded,
         reverifyActiveSession,
+        unlockIdleSession,
+        lockSessionNow,
         expiredSessionMeta,
         knownWorkspaces,
         syncState,
         getAuthToken,
+        getPendingUnsyncedCount,
         createWorkspace,
         loginToWorkspace,
         reauthenticateExpiredSession,
         enterLocalSandbox,
         logout,
+        purgeDeviceAndLogout,
         verifyActivePin,
+        verifyActivePinDetailed,
         changeMyPin,
         firstTimePinReset,
         updateActiveUserProfile,

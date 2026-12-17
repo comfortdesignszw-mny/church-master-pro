@@ -23,13 +23,14 @@ CREATE TABLE IF NOT EXISTS users (
   full_name TEXT NOT NULL,
   username TEXT NOT NULL,
   pin_hash TEXT NOT NULL,
-  role TEXT NOT NULL CHECK(role IN ('admin', 'secretary', 'finance_secretary', 'accountant', 'standard')),
+  role TEXT NOT NULL CHECK(role IN ('admin', 'secretary', 'finance_secretary', 'accountant', 'welfare_officer', 'standard')),
   profile_image TEXT DEFAULT '',
   phone TEXT DEFAULT '',
   email TEXT DEFAULT '',
   position TEXT DEFAULT '',
   is_active INTEGER NOT NULL DEFAULT 1,
   must_change_pin INTEGER NOT NULL DEFAULT 0,
+  pin_length INTEGER DEFAULT NULL,
   pin_updated_at TEXT DEFAULT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -37,6 +38,15 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 CREATE INDEX IF NOT EXISTS idx_users_tenant ON users(tenant_id);
+
+CREATE TABLE IF NOT EXISTS auth_rate_limits (
+  rate_key TEXT PRIMARY KEY,
+  failures INTEGER NOT NULL DEFAULT 0,
+  window_start INTEGER NOT NULL,
+  locked_until INTEGER DEFAULT NULL,
+  lock_level INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS pin_resets (
   id TEXT PRIMARY KEY,
@@ -61,6 +71,7 @@ CREATE TABLE IF NOT EXISTS members (
   email TEXT DEFAULT '',
   address TEXT DEFAULT '',
   dob TEXT DEFAULT '',
+  contribution_eligible INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL,
   deleted_at TEXT DEFAULT NULL,
   PRIMARY KEY (tenant_id, sync_id)
@@ -95,6 +106,8 @@ CREATE TABLE IF NOT EXISTS transactions (
   amount REAL NOT NULL DEFAULT 0,
   event_sync_id TEXT DEFAULT NULL,
   member_sync_id TEXT DEFAULT NULL,
+  family_member_sync_ids_json TEXT DEFAULT '[]',
+  family_label TEXT DEFAULT '',
   date TEXT NOT NULL,
   notes TEXT DEFAULT '',
   updated_at TEXT NOT NULL,

@@ -609,6 +609,26 @@ export function switchActiveDatabase(tenantId?: string | null): ChurchMasterData
   return db;
 }
 
+export async function deleteTenantDatabasePermanently(tenantId?: string | null): Promise<void> {
+  const dbName = tenantId ? `ChurchMasterProDB_${tenantId}` : 'ChurchMasterProDB';
+  const existing = dbRegistry.get(dbName);
+  if (existing) {
+    try {
+      existing.close();
+    } catch {
+      // safe ignore
+    }
+    dbRegistry.delete(dbName);
+  }
+  if (db.name === dbName) {
+    db = new ChurchMasterDatabase('ChurchMasterProDB');
+    if (dbName !== 'ChurchMasterProDB') {
+      dbRegistry.set('ChurchMasterProDB', db);
+    }
+  }
+  await Dexie.delete(dbName);
+}
+
 export async function checkLegacyLocalDataExists(): Promise<boolean> {
   const legacyDb = getTenantDatabase(null);
   const [mCount, eCount, tCount] = await Promise.all([

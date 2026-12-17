@@ -10,7 +10,7 @@ import { useAuth } from "@/lib/auth";
 import {
   Download, Menu, Moon, Sun, Sparkles,
   Search, Users, Calendar, Coins, X, Cloud, CloudOff,
-  RefreshCw, LogOut, AlertCircle, Bell, BellRing, Volume2, VolumeX, CheckCheck, Trash2, BookOpen, Gift, Check, ArrowUpRight, Megaphone, KeyRound
+  RefreshCw, LogOut, AlertCircle, Bell, BellRing, Volume2, VolumeX, CheckCheck, Trash2, BookOpen, Gift, Check, ArrowUpRight, Megaphone, KeyRound, Lock, ShieldAlert
 } from "lucide-react";
 import {
   dispatchPushNotification,
@@ -44,17 +44,31 @@ function AuthenticatedShell() {
     permissions,
     isOfflineSession,
     isLocalSandbox,
+    isIdleLocked,
     needsServerReauth,
     reverifyActiveSession,
+    unlockIdleSession,
+    getPendingUnsyncedCount,
     syncState,
     syncNow,
-    logout
+    logout,
+    purgeDeviceAndLogout
   } = useAuth();
 
   const [showReconnectModal, setShowReconnectModal] = useState(false);
   const [reconnectPin, setReconnectPin] = useState("");
   const [reconnectError, setReconnectError] = useState("");
   const [reconnectSubmitting, setReconnectSubmitting] = useState(false);
+
+  // Idle lock modal state
+  const [idlePin, setIdlePin] = useState("");
+  const [idleError, setIdleError] = useState("");
+  const [idleUnlocking, setIdleUnlocking] = useState(false);
+
+  // Sign out & remove device data confirmation modal
+  const [showLogoutMenuModal, setShowLogoutMenuModal] = useState(false);
+  const [unsyncedWarnCount, setUnsyncedWarnCount] = useState(0);
+  const [purgingDevice, setPurgingDevice] = useState(false);
 
   const [showBibleStudyBanner, setShowBibleStudyBanner] = useState(false);
   const [hideEventTicker, setHideEventTicker] = useState(false);
@@ -664,7 +678,7 @@ function AuthenticatedShell() {
                 disabled={syncState.status === 'syncing'}
                 title={
                   needsServerReauth
-                    ? 'Session verification required — click to enter your 4-digit PIN and resume sync'
+                    ? 'Session verification required — click to enter your PIN and resume sync'
                     : syncState.errorMessage
                       ? syncState.errorMessage
                       : syncState.lastSyncedAt
@@ -774,9 +788,14 @@ function AuthenticatedShell() {
             </div>
 
             <button
-              onClick={logout}
-              className="p-1.5 md:p-2 bg-midnight-950 text-slate-400 hover:text-rose-400 hover:bg-midnight-900 rounded border border-midnight-800 flex items-center justify-center transition"
-              title="Sign Out / Switch Workspace"
+              type="button"
+              onClick={async () => {
+                const count = await getPendingUnsyncedCount();
+                setUnsyncedWarnCount(count);
+                setShowLogoutMenuModal(true);
+              }}
+              className="p-1.5 md:p-2 bg-midnight-950 text-slate-400 hover:text-rose-400 hover:bg-midnight-900 rounded border border-midnight-800 flex items-center justify-center transition cursor-pointer"
+              title="Sign Out or Remove Data from Device"
             >
               <LogOut className="w-4 h-4" />
             </button>
@@ -1208,8 +1227,8 @@ function AuthenticatedShell() {
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                if (!/^\d{4}$/.test(reconnectPin)) {
-                  setReconnectError("Enter your 4-digit secret PIN.");
+                if (!/^\d{4,12}$/.test(reconnectPin)) {
+                  setReconnectError("Enter your secret PIN.");
                   return;
                 }
                 setReconnectSubmitting(true);
@@ -1229,7 +1248,7 @@ function AuthenticatedShell() {
               className="p-5 space-y-4"
             >
               <p className="text-xs text-slate-300 leading-relaxed">
-                Enter your 4-digit PIN to refresh your cloud session and immediately sync across devices.
+                Enter your PIN to refresh your cloud session and immediately sync across devices.
                 {syncState.pendingCount > 0
                   ? ` Your ${syncState.pendingCount} locally saved change(s) are safely preserved on this device.`
                   : " All local IndexedDB data remains preserved on this device."}
@@ -1243,17 +1262,18 @@ function AuthenticatedShell() {
 
               <div>
                 <label className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-1.5">
-                  4-Digit Account PIN
+                  Account Secret PIN
                 </label>
                 <input
                   type="password"
                   inputMode="numeric"
                   autoFocus
-                  maxLength={4}
+                  minLength={4}
+                  maxLength={12}
                   value={reconnectPin}
-                  onChange={(e) => setReconnectPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                  placeholder="••••"
-                  className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-4 py-2.5 text-center text-base font-black tracking-[0.5em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                  onChange={(e) => setReconnectPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                  placeholder="••••••"
+                  className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-4 py-2.5 text-center text-base font-black tracking-[0.35em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
                 />
               </div>
 
@@ -1278,7 +1298,7 @@ function AuthenticatedShell() {
                   </button>
                   <button
                     type="submit"
-                    disabled={reconnectSubmitting || reconnectPin.length !== 4}
+                    disabled={reconnectSubmitting || reconnectPin.length < 4}
                     className="px-4 py-2 rounded-lg text-xs font-bold bg-gold-500 hover:bg-gold-400 text-midnight-950 transition disabled:opacity-50 cursor-pointer flex items-center gap-1.5"
                   >
                     {reconnectSubmitting && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
@@ -1287,6 +1307,189 @@ function AuthenticatedShell() {
                 </div>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* 5-Minute Idle / Reopen Auto-Lock PIN Overlay */}
+      {isIdleLocked && !isLocalSandbox && (
+        <div
+          className="fixed inset-0 z-[360] bg-midnight-950/95 backdrop-blur-xl flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Workspace Locked"
+        >
+          <div className="w-full max-w-md bg-midnight-900 border border-gold-500/35 rounded-2xl shadow-[0_25px_75px_rgba(0,0,0,0.9)] overflow-hidden">
+            <div className="px-6 py-5 border-b border-midnight-800 bg-midnight-950/80 flex items-center gap-3.5">
+              <div className="w-10 h-10 rounded-xl bg-gold-500/15 border border-gold-500/30 flex items-center justify-center shrink-0">
+                <Lock className="w-5 h-5 text-gold-400" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-base font-bold text-white truncate">Session Locked</h3>
+                <p className="text-[11px] text-slate-400 truncate">
+                  {tenant?.name} · @{user?.username}
+                </p>
+              </div>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!/^\d{4,12}$/.test(idlePin)) {
+                  setIdleError("Enter your secret PIN.");
+                  return;
+                }
+                setIdleUnlocking(true);
+                setIdleError("");
+                try {
+                  const res = await unlockIdleSession(idlePin);
+                  if (!res.ok) {
+                    setIdleError(res.error || "Incorrect PIN.");
+                    return;
+                  }
+                  setIdlePin("");
+                } finally {
+                  setIdleUnlocking(false);
+                }
+              }}
+              className="p-6 space-y-4"
+            >
+              <p className="text-xs text-slate-300 leading-relaxed">
+                This workspace auto-locked after 5 minutes of inactivity. Enter your PIN to unlock your session.
+              </p>
+
+              {idleError && (
+                <div className="p-3 rounded-lg bg-rose-950/40 border border-rose-500/30 text-rose-300 text-xs font-semibold">
+                  {idleError}
+                </div>
+              )}
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-1.5">
+                  Secret PIN *
+                </label>
+                <input
+                  required
+                  type="password"
+                  inputMode="numeric"
+                  autoFocus
+                  minLength={4}
+                  maxLength={12}
+                  value={idlePin}
+                  onChange={(e) => setIdlePin(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                  placeholder="••••••"
+                  className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-4 py-2.5 text-center text-base font-black tracking-[0.35em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={idleUnlocking || idlePin.length < 4}
+                className="w-full px-4 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider bg-gold-500 hover:bg-gold-400 text-midnight-950 transition disabled:opacity-50 cursor-pointer flex items-center justify-center gap-2"
+              >
+                {idleUnlocking && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                <span>{idleUnlocking ? "Unlocking..." : "Unlock Workspace"}</span>
+              </button>
+
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-midnight-800">
+                <button
+                  type="button"
+                  onClick={logout}
+                  className="text-[11px] font-semibold text-slate-400 hover:text-white transition cursor-pointer"
+                >
+                  Switch Account
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const count = await getPendingUnsyncedCount();
+                    setUnsyncedWarnCount(count);
+                    setShowLogoutMenuModal(true);
+                  }}
+                  className="text-[11px] font-semibold text-rose-400 hover:text-rose-300 transition cursor-pointer"
+                >
+                  Log out &amp; remove device data
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Sign Out / Log Out and Remove Data From This Device Dialog */}
+      {showLogoutMenuModal && (
+        <div
+          className="fixed inset-0 z-[370] bg-midnight-950/85 backdrop-blur-md flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Sign Out Options"
+        >
+          <div className="w-full max-w-md bg-midnight-900 border border-midnight-700 rounded-2xl shadow-[0_25px_75px_rgba(0,0,0,0.9)] overflow-hidden">
+            <div className="px-5 py-4 border-b border-midnight-800 bg-midnight-950/80 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <LogOut className="w-4 h-4 text-gold-400" />
+                <h3 className="text-sm font-bold text-white">Sign Out Options</h3>
+              </div>
+              <button
+                type="button"
+                disabled={purgingDevice}
+                onClick={() => setShowLogoutMenuModal(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-midnight-800 transition cursor-pointer"
+                aria-label="Close sign out dialog"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4">
+              {unsyncedWarnCount > 0 ? (
+                <div className="p-3.5 rounded-xl bg-amber-950/40 border border-amber-500/35 text-amber-200 text-xs flex items-start gap-2.5">
+                  <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-bold text-amber-300">Unsynced Local Changes ({unsyncedWarnCount})</p>
+                    <p className="mt-0.5 leading-relaxed">
+                      You have {unsyncedWarnCount} pending change(s) not yet pushed to the server. Removing church data from this device will permanently erase them unless synced first.
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  Choose <strong className="text-white">Sign Out Only</strong> to keep offline church cache on this browser, or <strong className="text-rose-300">Log out and remove data from this device</strong> to wipe local IndexedDB databases and cached offline credentials for <span className="font-semibold text-white">{tenant?.name}</span>.
+                </p>
+              )}
+
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  disabled={purgingDevice}
+                  onClick={() => {
+                    setShowLogoutMenuModal(false);
+                    logout();
+                  }}
+                  className="w-full py-2.5 px-4 rounded-xl bg-midnight-950 hover:bg-midnight-800 border border-midnight-700 text-slate-200 font-bold text-xs transition cursor-pointer"
+                >
+                  Sign Out Only (Keep Offline Cache)
+                </button>
+
+                <button
+                  type="button"
+                  disabled={purgingDevice}
+                  onClick={async () => {
+                    setPurgingDevice(true);
+                    try {
+                      await purgeDeviceAndLogout();
+                      setShowLogoutMenuModal(false);
+                    } finally {
+                      setPurgingDevice(false);
+                    }
+                  }}
+                  className="w-full py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold text-xs transition cursor-pointer flex items-center justify-center gap-2"
+                >
+                  {purgingDevice && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                  <span>Log out and remove data from this device</span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

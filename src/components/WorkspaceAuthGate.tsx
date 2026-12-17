@@ -20,6 +20,7 @@ import { LegalDocsModal, type LegalDocType } from './LegalDocsModal';
 export function WorkspaceAuthGate() {
   const {
     knownWorkspaces,
+    expiredSessionMeta,
     createWorkspace,
     loginToWorkspace,
     firstTimePinReset,
@@ -76,8 +77,8 @@ export function WorkspaceAuthGate() {
     setErrorMsg('');
 
     if (showFirstTimeReset) {
-      if (!/^\d{4}$/.test(newResetPin)) {
-        setErrorMsg('New personal PIN must be exactly 4 numeric digits.');
+      if (!/^\d{6,12}$/.test(newResetPin)) {
+        setErrorMsg('New personal PIN must be 6 to 12 numeric digits.');
         return;
       }
       if (newResetPin !== confirmResetPin) {
@@ -121,8 +122,8 @@ export function WorkspaceAuthGate() {
     e.preventDefault();
     setErrorMsg('');
 
-    if (!/^\d{4}$/.test(adminPin)) {
-      setErrorMsg('Administrator PIN must be exactly 4 numeric digits.');
+    if (!/^\d{6,12}$/.test(adminPin)) {
+      setErrorMsg('Administrator PIN must be 6 to 12 numeric digits.');
       return;
     }
     if (adminPin !== adminConfirmPin) {
@@ -221,6 +222,13 @@ export function WorkspaceAuthGate() {
         </div>
 
         <div className="p-6 md:p-7 space-y-5">
+          {expiredSessionMeta?.reason && !errorMsg && (
+            <div className="bg-amber-950/40 border border-amber-500/30 text-amber-200 px-4 py-3 rounded-xl text-xs font-semibold flex items-start gap-2.5">
+              <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <span>{expiredSessionMeta.reason}</span>
+            </div>
+          )}
+
           {errorMsg && (
             <div className="bg-rose-950/40 border border-rose-500/30 text-rose-300 px-4 py-3 rounded-xl text-xs font-semibold flex items-start gap-2.5">
               <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
@@ -345,7 +353,7 @@ export function WorkspaceAuthGate() {
                 </div>
                 <div>
                   <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                    {showFirstTimeReset ? 'Initial / Current 4-Digit PIN *' : '4-Digit PIN *'}
+                    {showFirstTimeReset ? 'Initial / Current PIN *' : 'Secret PIN (6+ Digits) *'}
                   </label>
                   <div className="relative">
                     <KeyRound className="w-4 h-4 text-gold-500 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -353,12 +361,13 @@ export function WorkspaceAuthGate() {
                       required
                       type="password"
                       inputMode="numeric"
-                      pattern="[0-9]{4}"
-                      maxLength={4}
+                      pattern="[0-9]{4,12}"
+                      minLength={4}
+                      maxLength={12}
                       value={loginPin}
-                      onChange={(e) => setLoginPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                      placeholder="••••"
-                      className="w-full bg-midnight-950 border border-midnight-700 rounded-lg pl-9 pr-3 py-2.5 text-sm font-black tracking-[0.4em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                      onChange={(e) => setLoginPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                      placeholder="••••••"
+                      className="w-full bg-midnight-950 border border-midnight-700 rounded-lg pl-9 pr-3 py-2.5 text-sm font-black tracking-[0.35em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
                     />
                   </div>
                 </div>
@@ -368,18 +377,19 @@ export function WorkspaceAuthGate() {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1 border-t border-midnight-800/70">
                   <div>
                     <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                      New Secret 4-Digit PIN *
+                      New Secret PIN (6+ Digits) *
                     </label>
                     <input
                       required
                       type="password"
                       inputMode="numeric"
-                      pattern="[0-9]{4}"
-                      maxLength={4}
+                      pattern="[0-9]{6,12}"
+                      minLength={6}
+                      maxLength={12}
                       value={newResetPin}
-                      onChange={(e) => setNewResetPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                      placeholder="••••"
-                      className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2.5 text-sm text-center font-black tracking-[0.4em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                      onChange={(e) => setNewResetPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                      placeholder="••••••"
+                      className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2.5 text-sm text-center font-black tracking-[0.35em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
                     />
                   </div>
                   <div>
@@ -390,12 +400,13 @@ export function WorkspaceAuthGate() {
                       required
                       type="password"
                       inputMode="numeric"
-                      pattern="[0-9]{4}"
-                      maxLength={4}
+                      pattern="[0-9]{6,12}"
+                      minLength={6}
+                      maxLength={12}
                       value={confirmResetPin}
-                      onChange={(e) => setConfirmResetPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                      placeholder="••••"
-                      className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2.5 text-sm text-center font-black tracking-[0.4em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                      onChange={(e) => setConfirmResetPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                      placeholder="••••••"
+                      className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2.5 text-sm text-center font-black tracking-[0.35em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
                     />
                   </div>
                 </div>
@@ -557,32 +568,34 @@ export function WorkspaceAuthGate() {
                   </div>
                   <div>
                     <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
-                      4-Digit PIN *
+                      6+ Digit PIN *
                     </label>
                     <input
                       required
                       type="password"
                       inputMode="numeric"
-                      maxLength={4}
+                      minLength={6}
+                      maxLength={12}
                       value={adminPin}
-                      onChange={(e) => setAdminPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                      placeholder="••••"
-                      className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2 text-sm text-center font-black tracking-[0.4em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                      onChange={(e) => setAdminPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                      placeholder="••••••"
+                      className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2 text-sm text-center font-black tracking-[0.35em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
                     />
                   </div>
                   <div>
                     <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
-                      Confirm 4-Digit PIN *
+                      Confirm 6+ Digit PIN *
                     </label>
                     <input
                       required
                       type="password"
                       inputMode="numeric"
-                      maxLength={4}
+                      minLength={6}
+                      maxLength={12}
                       value={adminConfirmPin}
-                      onChange={(e) => setAdminConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                      placeholder="••••"
-                      className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2 text-sm text-center font-black tracking-[0.4em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                      onChange={(e) => setAdminConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                      placeholder="••••••"
+                      className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2 text-sm text-center font-black tracking-[0.35em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
                     />
                   </div>
                 </div>

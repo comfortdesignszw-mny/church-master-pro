@@ -1,12 +1,13 @@
-import React, { useState } from "react";
+import React, { useState, Suspense } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db } from "@/db";
 import { Users, Wallet, Calendar as CalendarIcon, TrendingUp, Plus, UserPlus, FileText, Sparkles, BookOpen, CalendarPlus, ChevronLeft, ChevronRight, Share2 } from "lucide-react";
-import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from 'recharts';
 import { Link } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
 import { useDailyBibleVerse } from "@/lib/verseOfTheDay";
 import { VerseShareModal } from "@/components/VerseShareModal";
+
+const DashboardTrendChart = React.lazy(() => import("@/components/charts/DashboardTrendChart"));
 
 export function Dashboard() {
   const { permissions, tenant, isLocalSandbox, syncState } = useAuth();
@@ -233,21 +234,9 @@ export function Dashboard() {
           </div>
           <div className="flex-1 p-4 md:p-6">
              {chartData.length > 0 ? (
-               <div className="h-48 md:h-64 w-full">
-                 <ResponsiveContainer width="100%" height="100%">
-                   <BarChart data={chartData} margin={{ top: 20, right: 10, left: 0, bottom: 5 }}>
-                     <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" vertical={false} />
-                     <XAxis dataKey="name" stroke="#64748b" fontSize={9} tickLine={false} axisLine={false} fontWeight="bold" />
-                     <YAxis stroke="#64748b" fontSize={9} tickLine={false} axisLine={false} tickFormatter={(value) => `$${value}`} width={40} fontWeight="bold" />
-                     <Tooltip 
-                       cursor={{fill: '#020617'}}
-                       contentStyle={{ backgroundColor: '#0A0F1D', borderColor: '#1e293b', color: '#f8fafc', borderRadius: '0.5rem', fontSize: '12px' }} 
-                       itemStyle={{ color: '#fbbf24', fontWeight: 'bold' }}
-                     />
-                     <Bar dataKey="amount" fill="#3b82f6" radius={[4, 4, 0, 0]} maxBarSize={50} />
-                   </BarChart>
-                 </ResponsiveContainer>
-               </div>
+               <Suspense fallback={<div className="h-48 md:h-64 flex items-center justify-center text-slate-500 text-xs font-semibold">Loading chart...</div>}>
+                 <DashboardTrendChart data={chartData} />
+               </Suspense>
              ) : (
                <div className="h-48 md:h-64 flex items-center justify-center text-slate-500 text-xs md:text-sm font-bold">No contributions recorded yet</div>
              )}

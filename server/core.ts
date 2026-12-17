@@ -1,5 +1,6 @@
 // Runtime-agnostic multi-tenant Cloudflare D1 / SQLite API engine
 // Compatible with both Cloudflare Pages Functions / Workers (env.DB) and Node.js Express (node:sqlite / D1 REST API)
+import { buildSecurityHeaders } from './securityHeaders.ts';
 
 export type UserRole = 'admin' | 'secretary' | 'finance_secretary' | 'accountant' | 'welfare_officer' | 'standard';
 
@@ -17,6 +18,50 @@ export type SyncTableName =
   | 'church_notices'
   | 'notice_replies';
 
+const VALID_SYNC_TABLES: ReadonlySet<string> = new Set<SyncTableName>([
+  'members',
+  'events',
+  'transactions',
+  'settings_church',
+  'settings_personal',
+  'bible_interactions',
+  'study_notes',
+  'study_topics',
+  'reading_progress',
+  'bible_versions',
+  'church_notices',
+  'notice_replies'
+]);
+
+const NON_WELFARE_PROTECTED_CATEGORIES: ReadonlySet<string> = new Set([
+  'church rent',
+  'gifts',
+  'pledges',
+  'sunday collections',
+  'fundraisings',
+  'charity contributions',
+  'charity work',
+  'funeral',
+  'church rent, bills and utilities',
+  'other emergencies'
+]);
+
+export function isWelfareTransactionCategoryAllowed(categoryRaw: unknown, eventSyncId?: unknown): boolean {
+  if (eventSyncId !== null && eventSyncId !== undefined && String(eventSyncId).trim() !== '') {
+    return false;
+  }
+  const clean = String(categoryRaw || '').trim();
+  if (!clean) return false;
+  const lower = clean.toLowerCase();
+  if (NON_WELFARE_PROTECTED_CATEGORIES.has(lower)) {
+    return false;
+  }
+  if (lower.endsWith(' contribution') || lower.endsWith(' outgoing funds')) {
+    return false;
+  }
+  return true;
+}
+
 export interface D1PreparedStatementLike {
   bind(...values: unknown[]): D1PreparedStatementLike;
   first<T = Record<string, unknown>>(colName?: string): Promise<T | null>;
@@ -32,6 +77,8 @@ export interface ServerRuntimeContext {
   db: D1DatabaseLike;
   engine: 'cloudflare-d1' | 'cloudflare-d1-http' | 'sqlite-local';
   sessionSecret?: string;
+  cspMode?: string;
+  now?: () => number;
   onTenantDataChanged?: (tenantId: string, kind: string) => void;
 }
 
@@ -48,6 +95,12 @@ const VALID_ROLES: ReadonlySet<string> = new Set(['admin', 'secretary', 'finance
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 30; // 30 days persistent sliding session
 const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1000;
 const SESSION_RENEW_THRESHOLD_MS = 1000 * 60 * 60 * 24 * 25; // Renew rolling token/cookie when < 25 days left
+const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const ACCOUNT_MAX_FAILURES = 5;
+const IP_MAX_FAILURES = 15;
+const IP_MAX_BURST_REQUESTS = 60;
+const IP_BURST_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
+const BASE_LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes (doubles per strike up to 60 min)
 
 // Cached runtime signing secret (sourced from env.SESSION_SECRET or persisted in server_secrets)
 let cachedRuntimeSecret: string | null = null;
@@ -344,10 +397,125 @@ function validateUsername(raw: string): string | null {
   return trimmed;
 }
 
-function validatePin(raw: string): string | null {
+function validateNewPin(raw: string): string | null {
   const trimmed = String(raw || '').trim();
-  if (!/^\d{4}$/.test(trimmed)) return null;
+  if (!/^\d{6,12}$/.test(trimmed)) return null;
   return trimmed;
+}
+
+function validateLoginOrCurrentPin(raw: string): string | null {
+  const trimmed = String(raw || '').trim();
+  // Accept legacy 4-5 digit PINs ONLY for verification/migration; all new/reset PINs must be 6–12 digits
+  if (!/^\d{4,12}$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function extractClientIp(request: Request): string {
+  const cfIp = (request.headers.get('cf-connecting-ip') || '').trim();
+  if (cfIp) return cfIp.slice(0, 64);
+  const realIp = (request.headers.get('x-real-ip') || '').trim();
+  if (realIp) return realIp.slice(0, 64);
+  const xff = (request.headers.get('x-forwarded-for') || '').split(',')[0]?.trim();
+  if (xff) return xff.slice(0, 64);
+  return 'unknown-ip';
+}
+
+async function checkRateLimitLock(
+  db: D1DatabaseLike,
+  rateKey: string,
+  nowMs: number
+): Promise<{ blocked: boolean; retryAfterSeconds: number }> {
+  try {
+    const row = await db
+      .prepare('SELECT locked_until FROM auth_rate_limits WHERE rate_key = ?')
+      .bind(rateKey)
+      .first<{ locked_until?: number | null }>();
+    if (row && typeof row.locked_until === 'number' && row.locked_until > nowMs) {
+      const retryAfterSeconds = Math.max(1, Math.ceil((row.locked_until - nowMs) / 1000));
+      return { blocked: true, retryAfterSeconds };
+    }
+    return { blocked: false, retryAfterSeconds: 0 };
+  } catch {
+    return { blocked: false, retryAfterSeconds: 0 };
+  }
+}
+
+async function recordRateLimitAttempt(
+  db: D1DatabaseLike,
+  rateKey: string,
+  nowMs: number,
+  options: { maxAttempts: number; windowMs: number; lockoutMs: number }
+): Promise<{ locked: boolean; retryAfterSeconds: number; remainingAttempts: number }> {
+  const existing = await db
+    .prepare('SELECT failures, window_start, locked_until, lock_level FROM auth_rate_limits WHERE rate_key = ?')
+    .bind(rateKey)
+    .first<{ failures?: number; window_start?: number; locked_until?: number | null; lock_level?: number }>();
+
+  const nowIso = new Date(nowMs).toISOString();
+  if (existing && typeof existing.locked_until === 'number' && existing.locked_until > nowMs) {
+    return {
+      locked: true,
+      retryAfterSeconds: Math.max(1, Math.ceil((existing.locked_until - nowMs) / 1000)),
+      remainingAttempts: 0
+    };
+  }
+
+  const windowExpired = !existing || nowMs - Number(existing.window_start || 0) > options.windowMs;
+  const previousFailures = windowExpired ? 0 : Number(existing.failures || 0);
+  const nextFailures = previousFailures + 1;
+  const windowStart = windowExpired ? nowMs : Number(existing.window_start || nowMs);
+  const prevLockLevel = existing ? Number(existing.lock_level || 0) : 0;
+
+  if (nextFailures >= options.maxAttempts) {
+    const multiplier = Math.min(4, 1 << Math.min(2, prevLockLevel));
+    const lockedUntil = nowMs + options.lockoutMs * multiplier;
+    const nextLockLevel = prevLockLevel + 1;
+    await db
+      .prepare(
+        `INSERT OR REPLACE INTO auth_rate_limits (rate_key, failures, window_start, locked_until, lock_level, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .bind(rateKey, nextFailures, windowStart, lockedUntil, nextLockLevel, nowIso)
+      .run();
+    return {
+      locked: true,
+      retryAfterSeconds: Math.max(1, Math.ceil((lockedUntil - nowMs) / 1000)),
+      remainingAttempts: 0
+    };
+  }
+
+  await db
+    .prepare(
+      `INSERT OR REPLACE INTO auth_rate_limits (rate_key, failures, window_start, locked_until, lock_level, updated_at)
+       VALUES (?, ?, ?, NULL, ?, ?)`
+    )
+    .bind(rateKey, nextFailures, windowStart, prevLockLevel, nowIso)
+    .run();
+
+  return {
+    locked: false,
+    retryAfterSeconds: 0,
+    remainingAttempts: Math.max(0, options.maxAttempts - nextFailures)
+  };
+}
+
+async function clearRateLimit(db: D1DatabaseLike, rateKey: string): Promise<void> {
+  try {
+    await db.prepare('DELETE FROM auth_rate_limits WHERE rate_key = ?').bind(rateKey).run();
+  } catch {
+    // Non-fatal cleanup
+  }
+}
+
+function tooManyRequestsResponse(retryAfterSeconds: number, message: string): Response {
+  return jsonResponse(
+    {
+      error: message,
+      retryAfterSeconds
+    },
+    429,
+    { 'Retry-After': String(Math.max(1, retryAfterSeconds)) }
+  );
 }
 
 const SCHEMA_STATEMENTS = [
@@ -355,6 +523,14 @@ const SCHEMA_STATEMENTS = [
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
     created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS auth_rate_limits (
+    rate_key TEXT PRIMARY KEY,
+    failures INTEGER NOT NULL DEFAULT 0,
+    window_start INTEGER NOT NULL,
+    locked_until INTEGER DEFAULT NULL,
+    lock_level INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS tenants (
     id TEXT PRIMARY KEY,
@@ -383,6 +559,7 @@ const SCHEMA_STATEMENTS = [
     position TEXT DEFAULT '',
     is_active INTEGER NOT NULL DEFAULT 1,
     must_change_pin INTEGER NOT NULL DEFAULT 0,
+    pin_length INTEGER DEFAULT NULL,
     pin_updated_at TEXT DEFAULT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -606,6 +783,7 @@ const SCHEMA_MIGRATIONS = [
   `ALTER TABLE users ADD COLUMN email TEXT DEFAULT ''`,
   `ALTER TABLE users ADD COLUMN position TEXT DEFAULT ''`,
   `ALTER TABLE users ADD COLUMN must_change_pin INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE users ADD COLUMN pin_length INTEGER DEFAULT NULL`,
   `ALTER TABLE users ADD COLUMN pin_updated_at TEXT DEFAULT NULL`,
   `ALTER TABLE bible_versions ADD COLUMN chunk_count INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE members ADD COLUMN contribution_eligible INTEGER NOT NULL DEFAULT 0`,
@@ -613,9 +791,9 @@ const SCHEMA_MIGRATIONS = [
   `ALTER TABLE transactions ADD COLUMN family_label TEXT DEFAULT ''`
 ];
 
-let schemaInitialized = false;
+const initializedDbs = new WeakSet<D1DatabaseLike>();
 export async function ensureSchema(db: D1DatabaseLike): Promise<void> {
-  if (schemaInitialized) return;
+  if (initializedDbs.has(db)) return;
   for (const sql of SCHEMA_STATEMENTS) {
     await db.prepare(sql).run();
   }
@@ -627,7 +805,7 @@ export async function ensureSchema(db: D1DatabaseLike): Promise<void> {
     }
   }
 
-  // Ensure existing users table CHECK constraint allows 'finance_secretary' and carries pin_updated_at
+  // Ensure existing users table CHECK constraint allows 'finance_secretary' & 'welfare_officer' and carries pin_updated_at & pin_length
   try {
     const tableInfo = await db
       .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'")
@@ -650,6 +828,7 @@ export async function ensureSchema(db: D1DatabaseLike): Promise<void> {
             position TEXT DEFAULT '',
             is_active INTEGER NOT NULL DEFAULT 1,
             must_change_pin INTEGER NOT NULL DEFAULT 0,
+            pin_length INTEGER DEFAULT NULL,
             pin_updated_at TEXT DEFAULT NULL,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,
@@ -661,12 +840,12 @@ export async function ensureSchema(db: D1DatabaseLike): Promise<void> {
         .prepare(
           `INSERT OR IGNORE INTO users_migrated (
             id, tenant_id, full_name, username, pin_hash, role,
-            profile_image, phone, email, position, is_active, must_change_pin, pin_updated_at, created_at, updated_at
+            profile_image, phone, email, position, is_active, must_change_pin, pin_length, pin_updated_at, created_at, updated_at
           )
           SELECT
             id, tenant_id, full_name, username, pin_hash, role,
             COALESCE(profile_image, ''), COALESCE(phone, ''), COALESCE(email, ''), COALESCE(position, ''),
-            is_active, COALESCE(must_change_pin, 0), pin_updated_at, created_at, updated_at
+            is_active, COALESCE(must_change_pin, 0), pin_length, pin_updated_at, created_at, updated_at
           FROM users`
         )
         .run();
@@ -678,7 +857,7 @@ export async function ensureSchema(db: D1DatabaseLike): Promise<void> {
     console.warn('[ensureSchema users table check migration warning]', err);
   }
 
-  schemaInitialized = true;
+  initializedDbs.add(db);
 }
 
 async function authenticateRequest(
@@ -709,7 +888,7 @@ async function authenticateRequest(
   if (!claims) return null;
 
   const dbUser = await ctx.db
-    .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_updated_at, created_at FROM users WHERE id = ? AND tenant_id = ?')
+    .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_length, pin_updated_at, created_at FROM users WHERE id = ? AND tenant_id = ?')
     .bind(claims.userId, claims.tenantId)
     .first<Record<string, unknown>>();
 
@@ -917,6 +1096,8 @@ function formatNoticeReplyRow(r: Record<string, unknown>) {
 }
 
 function formatPublicUser(row: Record<string, unknown>) {
+  const pinLen = row.pin_length !== null && row.pin_length !== undefined ? Number(row.pin_length) : null;
+  const requiresPinUpgrade = pinLen !== null && pinLen < 6;
   return {
     id: String(row.id),
     tenantId: String(row.tenant_id),
@@ -928,7 +1109,9 @@ function formatPublicUser(row: Record<string, unknown>) {
     email: String(row.email || ''),
     position: String(row.position || ''),
     isActive: Number(row.is_active) === 1,
-    mustChangePin: Number(row.must_change_pin) === 1,
+    mustChangePin: Number(row.must_change_pin) === 1 || requiresPinUpgrade,
+    pinLength: pinLen,
+    requiresPinUpgrade,
     pinUpdatedAt: row.pin_updated_at ? String(row.pin_updated_at) : null,
     createdAt: String(row.created_at || '')
   };
@@ -998,13 +1181,47 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown> |
   }
 }
 
+function attachSecurityHeaders(response: Response, ctx: ServerRuntimeContext): Response {
+  const secHeaders = buildSecurityHeaders({ cspMode: ctx.cspMode });
+  const headers = new Headers(response.headers);
+  for (const [k, v] of Object.entries(secHeaders)) {
+    if (!headers.has(k)) {
+      headers.set(k, v);
+    }
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers
+  });
+}
+
 export async function handleApiRequest(request: Request, ctx: ServerRuntimeContext): Promise<Response> {
+  const rawResponse = await routeApiRequest(request, ctx);
+  return attachSecurityHeaders(rawResponse, ctx);
+}
+
+async function routeApiRequest(request: Request, ctx: ServerRuntimeContext): Promise<Response> {
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method.toUpperCase();
+  const getNowMs = () => (ctx.now ? ctx.now() : Date.now());
 
   try {
     await ensureSchema(ctx.db);
+
+    // 0. CSP Violation Report Collector (used during Report-Only rollout & monitoring)
+    if (path === '/api/csp-report' && method === 'POST') {
+      try {
+        const text = await request.text();
+        if (text && text.length <= 16384) {
+          console.warn('[CSP Report]', text.slice(0, 600));
+        }
+      } catch {
+        // Ignore malformed report payload
+      }
+      return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store' } });
+    }
 
     // 1. Health Check
     if (path === '/api/health' && method === 'GET') {
@@ -1019,6 +1236,21 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
 
     // 2. Create New Church Workspace (First User = Admin)
     if (path === '/api/auth/create-workspace' && method === 'POST') {
+      const nowMs = getNowMs();
+      const clientIp = extractClientIp(request);
+      const ipCreateKey = `ip:${clientIp}:create-workspace`;
+      const createBurst = await recordRateLimitAttempt(ctx.db, ipCreateKey, nowMs, {
+        maxAttempts: 10,
+        windowMs: 60 * 60 * 1000,
+        lockoutMs: 30 * 60 * 1000
+      });
+      if (createBurst.locked) {
+        return tooManyRequestsResponse(
+          createBurst.retryAfterSeconds,
+          `Too many workspace creation attempts from this network. Try again in ${Math.ceil(createBurst.retryAfterSeconds / 60)} minute(s).`
+        );
+      }
+
       const body = await readJsonBody(request);
       if (!body) return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
 
@@ -1029,7 +1261,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       const venue = String(body.venue || '').trim();
       const fullName = String(body.fullName || '').trim();
       const username = validateUsername(String(body.username || ''));
-      const pin = validatePin(String(body.pin || ''));
+      const pin = validateNewPin(String(body.pin || ''));
       const requestedTenantId = body.customTenantId ? normalizeTenantIdInput(String(body.customTenantId)) : '';
 
       if (!churchName || churchName.length < 2) {
@@ -1042,7 +1274,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         return jsonResponse({ error: 'Username must be 3–32 characters (letters, numbers, dot, underscore, hyphen).' }, 400);
       }
       if (!pin) {
-        return jsonResponse({ error: 'Security PIN must be exactly 4 numeric digits.' }, 400);
+        return jsonResponse({ error: 'Security PIN must be at least 6 numeric digits (6–12 digits).' }, 400);
       }
       if (requestedTenantId && (requestedTenantId.length < 4 || requestedTenantId.length > 24)) {
         return jsonResponse({ error: 'Custom Workspace ID must be 4–24 alphanumeric characters.' }, 400);
@@ -1065,7 +1297,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         }
       }
 
-      const now = new Date().toISOString();
+      const now = new Date(nowMs).toISOString();
       const adminId = crypto.randomUUID();
       const pinHash = await hashPin(pin);
 
@@ -1089,10 +1321,10 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
 
       await ctx.db
         .prepare(
-          `INSERT INTO users (id, tenant_id, full_name, username, pin_hash, role, is_active, must_change_pin, pin_updated_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'admin', 1, 0, ?, ?, ?)`
+          `INSERT INTO users (id, tenant_id, full_name, username, pin_hash, role, is_active, must_change_pin, pin_length, pin_updated_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'admin', 1, 0, ?, ?, ?, ?)`
         )
-        .bind(adminId, tenantId, fullName, username, pinHash, now, now, now)
+        .bind(adminId, tenantId, fullName, username, pinHash, pin.length, now, now, now)
         .run();
 
       const claims: AuthSessionClaims = {
@@ -1101,7 +1333,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         username,
         fullName,
         role: 'admin',
-        exp: Date.now() + SESSION_TTL_MS
+        exp: nowMs + SESSION_TTL_MS
       };
       const secret = await resolveSigningSecret(ctx.db, ctx.sessionSecret);
       const token = await signSessionToken(claims, secret);
@@ -1120,6 +1352,8 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
           position: 'Church Admin',
           isActive: true,
           mustChangePin: false,
+          pinLength: pin.length,
+          requiresPinUpgrade: false,
           pinUpdatedAt: now,
           createdAt: now
         },
@@ -1142,18 +1376,58 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       });
     }
 
-    // 3. Login into Existing Church Workspace (Auto-Detect by Username + PIN or Filter by Church Name / Workspace ID)
+    // 3. Login into Existing Church Workspace (Rate-Limited per IP & Account, supports 4-digit legacy migration)
     if (path === '/api/auth/login' && method === 'POST') {
+      const nowMs = getNowMs();
+      const clientIp = extractClientIp(request);
+      const ipBurstKey = `ip:${clientIp}:auth-burst`;
+      const ipFailKey = `ip:${clientIp}:auth-fail`;
+
+      const ipLockCheck = await checkRateLimitLock(ctx.db, ipFailKey, nowMs);
+      if (ipLockCheck.blocked) {
+        return tooManyRequestsResponse(
+          ipLockCheck.retryAfterSeconds,
+          `Too many failed sign-in attempts from this network. Locked for ${Math.ceil(ipLockCheck.retryAfterSeconds / 60)} minute(s).`
+        );
+      }
+      const burstCheck = await recordRateLimitAttempt(ctx.db, ipBurstKey, nowMs, {
+        maxAttempts: IP_MAX_BURST_REQUESTS,
+        windowMs: IP_BURST_WINDOW_MS,
+        lockoutMs: 5 * 60 * 1000
+      });
+      if (burstCheck.locked) {
+        return tooManyRequestsResponse(
+          burstCheck.retryAfterSeconds,
+          'Too many authentication requests from this IP. Please wait a few minutes before trying again.'
+        );
+      }
+
       const body = await readJsonBody(request);
       if (!body) return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
 
       const explicitTenantIdRaw = String(body.tenantId || '').trim();
       const workspaceQueryRaw = String(body.churchName || body.workspace || explicitTenantIdRaw || '').trim();
       const username = validateUsername(String(body.username || ''));
-      const pin = validatePin(String(body.pin || ''));
+      const pin = validateLoginOrCurrentPin(String(body.pin || ''));
 
       if (!username || !pin) {
-        return jsonResponse({ error: 'Valid username and 4-digit PIN are required.' }, 400);
+        return jsonResponse({ error: 'Valid username and numeric PIN (minimum 6 digits, or legacy 4 digits) are required.' }, 400);
+      }
+
+      const acctScope = workspaceQueryRaw ? normalizeTenantIdInput(workspaceQueryRaw) || workspaceQueryRaw.toLowerCase().slice(0, 48) : 'global';
+      const acctRateKey = `acct:login:${acctScope}:${username}`;
+      const acctUserWideKey = `acct:login:user:${username}`;
+
+      const [acctLock1, acctLock2] = await Promise.all([
+        checkRateLimitLock(ctx.db, acctRateKey, nowMs),
+        checkRateLimitLock(ctx.db, acctUserWideKey, nowMs)
+      ]);
+      if (acctLock1.blocked || acctLock2.blocked) {
+        const waitSec = Math.max(acctLock1.retryAfterSeconds, acctLock2.retryAfterSeconds);
+        return tooManyRequestsResponse(
+          waitSec,
+          `Account temporarily locked due to repeated invalid PIN attempts. Try again in ${Math.ceil(waitSec / 60)} minute(s).`
+        );
       }
 
       // Query all active user accounts matching username joined with their tenant workspace
@@ -1161,7 +1435,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         .prepare(
           `SELECT
              u.id, u.tenant_id, u.full_name, u.username, u.pin_hash, u.role, u.profile_image,
-             u.phone, u.email, u.position, u.is_active, u.must_change_pin, u.pin_updated_at, u.created_at,
+             u.phone, u.email, u.position, u.is_active, u.must_change_pin, u.pin_length, u.pin_updated_at, u.created_at,
              t.id AS t_id, t.name AS t_name, t.branch AS t_branch, t.district AS t_district,
              t.province AS t_province, t.phone AS t_phone, t.address AS t_address,
              t.email AS t_email, t.venue AS t_venue, t.logo AS t_logo,
@@ -1189,7 +1463,6 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         if (exactMatches.length > 0) {
           candidates = exactMatches;
         } else {
-          // Helpful partial Church Name match (e.g. user types "Harare Central" for "AFC - Harare Central")
           candidates = candidates.filter((row) => {
             const tName = String(row.t_name || '').replace(/\s+/g, ' ').trim().toLowerCase();
             return tName.includes(lowerNameQuery);
@@ -1206,7 +1479,31 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       }
 
       if (verifiedMatches.length === 0) {
-        return jsonResponse({ error: 'Invalid username, church name, or 4-digit PIN.' }, 401);
+        const [ipRes, acctRes] = await Promise.all([
+          recordRateLimitAttempt(ctx.db, ipFailKey, nowMs, {
+            maxAttempts: IP_MAX_FAILURES,
+            windowMs: RATE_LIMIT_WINDOW_MS,
+            lockoutMs: BASE_LOCKOUT_MS
+          }),
+          recordRateLimitAttempt(ctx.db, acctRateKey, nowMs, {
+            maxAttempts: ACCOUNT_MAX_FAILURES,
+            windowMs: RATE_LIMIT_WINDOW_MS,
+            lockoutMs: BASE_LOCKOUT_MS
+          }),
+          recordRateLimitAttempt(ctx.db, acctUserWideKey, nowMs, {
+            maxAttempts: ACCOUNT_MAX_FAILURES + 2,
+            windowMs: RATE_LIMIT_WINDOW_MS,
+            lockoutMs: BASE_LOCKOUT_MS
+          })
+        ]);
+        if (acctRes.locked || ipRes.locked) {
+          const waitSec = Math.max(acctRes.retryAfterSeconds, ipRes.retryAfterSeconds);
+          return tooManyRequestsResponse(
+            waitSec,
+            `Too many invalid PIN attempts. Account access temporarily locked for ${Math.ceil(waitSec / 60)} minute(s).`
+          );
+        }
+        return jsonResponse({ error: 'Invalid username, church name, or PIN.' }, 401);
       }
 
       if (verifiedMatches.length > 1) {
@@ -1219,8 +1516,25 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         );
       }
 
+      await Promise.all([clearRateLimit(ctx.db, acctRateKey), clearRateLimit(ctx.db, acctUserWideKey)]);
+
       const matched = verifiedMatches[0];
       const tenantId = String(matched.t_id);
+      const isLegacyPin = pin.length < 6;
+      const now = new Date(nowMs).toISOString();
+
+      // Track PIN length and force mandatory 6+ digit upgrade for legacy (<6 digit) users
+      if (isLegacyPin || matched.pin_length === null || matched.pin_length === undefined || Number(matched.pin_length) !== pin.length) {
+        await ctx.db
+          .prepare(
+            `UPDATE users
+             SET pin_length = ?, must_change_pin = CASE WHEN ? = 1 THEN 1 ELSE must_change_pin END, updated_at = ?
+             WHERE id = ? AND tenant_id = ?`
+          )
+          .bind(pin.length, isLegacyPin ? 1 : 0, now, String(matched.id), tenantId)
+          .run();
+      }
+
       const dbUser: Record<string, unknown> = {
         id: matched.id,
         tenant_id: matched.tenant_id,
@@ -1232,7 +1546,8 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         email: matched.email,
         position: matched.position,
         is_active: matched.is_active,
-        must_change_pin: matched.must_change_pin,
+        must_change_pin: isLegacyPin ? 1 : matched.must_change_pin,
+        pin_length: pin.length,
         pin_updated_at: matched.pin_updated_at,
         created_at: matched.created_at
       };
@@ -1258,7 +1573,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         username: String(dbUser.username),
         fullName: String(dbUser.full_name),
         role,
-        exp: Date.now() + SESSION_TTL_MS
+        exp: nowMs + SESSION_TTL_MS
       };
       const secret = await resolveSigningSecret(ctx.db, ctx.sessionSecret);
       const token = await signSessionToken(claims, secret);
@@ -1272,25 +1587,87 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       });
     }
 
-    // 4. Verify Current PIN (for Terminal Screen Unlock while online)
+    // 4. Verify Current PIN (Rate-Limited, unlocks idle screen & detects legacy <6 digit PIN migration)
     if (path === '/api/auth/verify-pin' && method === 'POST') {
       const auth = await authenticateRequest(request, ctx);
       if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
 
+      const nowMs = getNowMs();
+      const clientIp = extractClientIp(request);
+      const acctRateKey = `acct:uid:${auth.claims.tenantId}:${auth.claims.userId}`;
+      const ipFailKey = `ip:${clientIp}:auth-fail`;
+
+      const [acctLock, ipLock] = await Promise.all([
+        checkRateLimitLock(ctx.db, acctRateKey, nowMs),
+        checkRateLimitLock(ctx.db, ipFailKey, nowMs)
+      ]);
+      if (acctLock.blocked || ipLock.blocked) {
+        const waitSec = Math.max(acctLock.retryAfterSeconds, ipLock.retryAfterSeconds);
+        return tooManyRequestsResponse(
+          waitSec,
+          `Too many failed PIN attempts. Verification locked for ${Math.ceil(waitSec / 60)} minute(s).`
+        );
+      }
+
       const body = await readJsonBody(request);
-      const pin = validatePin(String(body?.pin || ''));
-      if (!pin) return jsonResponse({ error: '4-digit PIN is required.' }, 400);
+      const pin = validateLoginOrCurrentPin(String(body?.pin || ''));
+      if (!pin) return jsonResponse({ error: 'Valid numeric PIN is required.' }, 400);
 
       const row = await ctx.db
-        .prepare('SELECT pin_hash FROM users WHERE id = ? AND tenant_id = ?')
+        .prepare('SELECT pin_hash, pin_length, must_change_pin FROM users WHERE id = ? AND tenant_id = ?')
         .bind(auth.claims.userId, auth.claims.tenantId)
         .first<Record<string, unknown>>();
 
       if (!row) return jsonResponse({ error: 'User not found' }, 404);
       const ok = await verifyPinHash(pin, String(row.pin_hash || ''));
-      if (!ok) return jsonResponse({ error: 'Invalid security PIN.' }, 401);
+      if (!ok) {
+        const [acctRes, ipRes] = await Promise.all([
+          recordRateLimitAttempt(ctx.db, acctRateKey, nowMs, {
+            maxAttempts: ACCOUNT_MAX_FAILURES,
+            windowMs: RATE_LIMIT_WINDOW_MS,
+            lockoutMs: BASE_LOCKOUT_MS
+          }),
+          recordRateLimitAttempt(ctx.db, ipFailKey, nowMs, {
+            maxAttempts: IP_MAX_FAILURES,
+            windowMs: RATE_LIMIT_WINDOW_MS,
+            lockoutMs: BASE_LOCKOUT_MS
+          })
+        ]);
+        if (acctRes.locked || ipRes.locked) {
+          const waitSec = Math.max(acctRes.retryAfterSeconds, ipRes.retryAfterSeconds);
+          return tooManyRequestsResponse(
+            waitSec,
+            `Too many invalid PIN attempts. Locked for ${Math.ceil(waitSec / 60)} minute(s).`
+          );
+        }
+        return jsonResponse({ error: 'Invalid security PIN.' }, 401);
+      }
 
-      return jsonResponse({ ok: true });
+      await clearRateLimit(ctx.db, acctRateKey);
+
+      const isLegacyPin = pin.length < 6;
+      const now = new Date(nowMs).toISOString();
+      if (isLegacyPin || row.pin_length === null || Number(row.pin_length) !== pin.length) {
+        await ctx.db
+          .prepare(
+            `UPDATE users
+             SET pin_length = ?, must_change_pin = CASE WHEN ? = 1 THEN 1 ELSE must_change_pin END, updated_at = ?
+             WHERE id = ? AND tenant_id = ?`
+          )
+          .bind(pin.length, isLegacyPin ? 1 : 0, now, auth.claims.userId, auth.claims.tenantId)
+          .run();
+      }
+
+      const freshUser = await ctx.db
+        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_length, pin_updated_at, created_at FROM users WHERE id = ? AND tenant_id = ?')
+        .bind(auth.claims.userId, auth.claims.tenantId)
+        .first<Record<string, unknown>>();
+
+      return jsonResponse({
+        ok: true,
+        user: freshUser ? formatPublicUser(freshUser) : formatPublicUser(auth.dbUser),
+        requiresPinUpgrade: isLegacyPin
+      });
     }
 
     // 5. Current Session Profile (+ sliding 30-day session renewal from HttpOnly cookie or Bearer token)
@@ -1337,20 +1714,44 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       const auth = await authenticateRequest(request, ctx);
       if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
 
+      const nowMs = getNowMs();
+      const clientIp = extractClientIp(request);
+      const acctRateKey = `acct:uid:${auth.claims.tenantId}:${auth.claims.userId}`;
+      const ipFailKey = `ip:${clientIp}:auth-fail`;
+
+      const [acctLock, ipLock] = await Promise.all([
+        checkRateLimitLock(ctx.db, acctRateKey, nowMs),
+        checkRateLimitLock(ctx.db, ipFailKey, nowMs)
+      ]);
+      if (acctLock.blocked || ipLock.blocked) {
+        const waitSec = Math.max(acctLock.retryAfterSeconds, ipLock.retryAfterSeconds);
+        return tooManyRequestsResponse(
+          waitSec,
+          `Too many failed PIN attempts. Locked for ${Math.ceil(waitSec / 60)} minute(s).`
+        );
+      }
+
       const body = await readJsonBody(request);
       if (!body) return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
 
       const action = String(body.action || 'change');
-      const now = new Date().toISOString();
+      const now = new Date(nowMs).toISOString();
 
       const row = await ctx.db
-        .prepare('SELECT pin_hash, must_change_pin FROM users WHERE id = ? AND tenant_id = ?')
+        .prepare('SELECT pin_hash, must_change_pin, pin_length FROM users WHERE id = ? AND tenant_id = ?')
         .bind(auth.claims.userId, auth.claims.tenantId)
         .first<Record<string, unknown>>();
 
       if (!row) return jsonResponse({ error: 'User account not found.' }, 404);
 
       if (action === 'keep') {
+        const storedLen = row.pin_length !== null && row.pin_length !== undefined ? Number(row.pin_length) : null;
+        if (storedLen === null || storedLen < 6) {
+          return jsonResponse({
+            error: 'Security policy requires at least 6 numeric digits. Legacy 4-digit PINs cannot be kept; please set a new 6+ digit PIN.'
+          }, 400);
+        }
+
         await ctx.db
           .prepare('UPDATE users SET must_change_pin = 0, pin_updated_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
           .bind(now, now, auth.claims.userId, auth.claims.tenantId)
@@ -1371,7 +1772,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         });
 
         const updated = await ctx.db
-          .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_updated_at, created_at FROM users WHERE id = ? AND tenant_id = ?')
+          .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_length, pin_updated_at, created_at FROM users WHERE id = ? AND tenant_id = ?')
           .bind(auth.claims.userId, auth.claims.tenantId)
           .first<Record<string, unknown>>();
 
@@ -1381,7 +1782,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
           username: String(updated!.username),
           fullName: String(updated!.full_name),
           role: String(updated!.role) as UserRole,
-          exp: Date.now() + SESSION_TTL_MS
+          exp: nowMs + SESSION_TTL_MS
         };
         const secret = await resolveSigningSecret(ctx.db, ctx.sessionSecret);
         const freshToken = await signSessionToken(claims, secret);
@@ -1393,27 +1794,47 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         );
       }
 
-      const newPin = validatePin(String(body.newPin || ''));
+      const newPin = validateNewPin(String(body.newPin || ''));
       if (!newPin) {
-        return jsonResponse({ error: 'New PIN must be exactly 4 numeric digits.' }, 400);
+        return jsonResponse({ error: 'New PIN must be at least 6 numeric digits (6–12 digits).' }, 400);
       }
 
       const isFirstLoginPending = Number(row.must_change_pin) === 1;
       if (!isFirstLoginPending) {
-        const currentPin = validatePin(String(body.currentPin || ''));
+        const currentPin = validateLoginOrCurrentPin(String(body.currentPin || ''));
         if (!currentPin) {
-          return jsonResponse({ error: 'Current 4-digit PIN is required.' }, 400);
+          return jsonResponse({ error: 'Current numeric PIN is required.' }, 400);
         }
         const currentMatches = await verifyPinHash(currentPin, String(row.pin_hash || ''));
         if (!currentMatches) {
+          const [acctRes, ipRes] = await Promise.all([
+            recordRateLimitAttempt(ctx.db, acctRateKey, nowMs, {
+              maxAttempts: ACCOUNT_MAX_FAILURES,
+              windowMs: RATE_LIMIT_WINDOW_MS,
+              lockoutMs: BASE_LOCKOUT_MS
+            }),
+            recordRateLimitAttempt(ctx.db, ipFailKey, nowMs, {
+              maxAttempts: IP_MAX_FAILURES,
+              windowMs: RATE_LIMIT_WINDOW_MS,
+              lockoutMs: BASE_LOCKOUT_MS
+            })
+          ]);
+          if (acctRes.locked || ipRes.locked) {
+            const waitSec = Math.max(acctRes.retryAfterSeconds, ipRes.retryAfterSeconds);
+            return tooManyRequestsResponse(
+              waitSec,
+              `Too many incorrect PIN attempts. Locked for ${Math.ceil(waitSec / 60)} minute(s).`
+            );
+          }
           return jsonResponse({ error: 'Current PIN is incorrect.' }, 401);
         }
+        await clearRateLimit(ctx.db, acctRateKey);
       }
 
       const newHash = await hashPin(newPin);
       await ctx.db
-        .prepare('UPDATE users SET pin_hash = ?, must_change_pin = 0, pin_updated_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
-        .bind(newHash, now, now, auth.claims.userId, auth.claims.tenantId)
+        .prepare('UPDATE users SET pin_hash = ?, must_change_pin = 0, pin_length = ?, pin_updated_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+        .bind(newHash, newPin.length, now, now, auth.claims.userId, auth.claims.tenantId)
         .run();
 
       await ctx.db
@@ -1431,7 +1852,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       });
 
       const updated = await ctx.db
-        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_updated_at, created_at FROM users WHERE id = ? AND tenant_id = ?')
+        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_length, pin_updated_at, created_at FROM users WHERE id = ? AND tenant_id = ?')
         .bind(auth.claims.userId, auth.claims.tenantId)
         .first<Record<string, unknown>>();
 
@@ -1441,7 +1862,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         username: String(updated!.username),
         fullName: String(updated!.full_name),
         role: String(updated!.role) as UserRole,
-        exp: Date.now() + SESSION_TTL_MS
+        exp: nowMs + SESSION_TTL_MS
       };
       const secret = await resolveSigningSecret(ctx.db, ctx.sessionSecret);
       const freshToken = await signSessionToken(claims, secret);
@@ -1453,29 +1874,66 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       );
     }
 
-    // 5d. Credential-Verified First-Time User / Self-Service PIN Reset (works during sign-in or session recovery)
+    // 5d. Credential-Verified First-Time User / Self-Service PIN Reset (Rate-Limited, supports 4-digit current PIN -> 6+ digit new PIN)
     if (path === '/api/auth/first-time-pin-reset' && method === 'POST') {
+      const nowMs = getNowMs();
+      const clientIp = extractClientIp(request);
+      const ipBurstKey = `ip:${clientIp}:auth-burst`;
+      const ipFailKey = `ip:${clientIp}:auth-fail`;
+
+      const ipLockCheck = await checkRateLimitLock(ctx.db, ipFailKey, nowMs);
+      if (ipLockCheck.blocked) {
+        return tooManyRequestsResponse(
+          ipLockCheck.retryAfterSeconds,
+          `Too many failed attempts from this network. Try again in ${Math.ceil(ipLockCheck.retryAfterSeconds / 60)} minute(s).`
+        );
+      }
+      const burstCheck = await recordRateLimitAttempt(ctx.db, ipBurstKey, nowMs, {
+        maxAttempts: IP_MAX_BURST_REQUESTS,
+        windowMs: IP_BURST_WINDOW_MS,
+        lockoutMs: 5 * 60 * 1000
+      });
+      if (burstCheck.locked) {
+        return tooManyRequestsResponse(burstCheck.retryAfterSeconds, 'Too many requests from this IP. Try again shortly.');
+      }
+
       const body = await readJsonBody(request);
       if (!body) return jsonResponse({ error: 'Invalid JSON request body.' }, 400);
 
       const explicitTenantIdRaw = String(body.tenantId || '').trim();
       const workspaceQueryRaw = String(body.churchName || body.workspace || explicitTenantIdRaw || '').trim();
       const username = validateUsername(String(body.username || ''));
-      const currentPin = validatePin(String(body.currentPin || ''));
-      const newPin = validatePin(String(body.newPin || ''));
+      const currentPin = validateLoginOrCurrentPin(String(body.currentPin || ''));
+      const newPin = validateNewPin(String(body.newPin || ''));
 
       if (!username || !currentPin) {
-        return jsonResponse({ error: 'Valid username and current 4-digit PIN are required.' }, 400);
+        return jsonResponse({ error: 'Valid username and current PIN are required.' }, 400);
       }
       if (!newPin) {
-        return jsonResponse({ error: 'New PIN must be exactly 4 numeric digits.' }, 400);
+        return jsonResponse({ error: 'New PIN must be at least 6 numeric digits (6–12 digits).' }, 400);
+      }
+
+      const acctScope = workspaceQueryRaw ? normalizeTenantIdInput(workspaceQueryRaw) || workspaceQueryRaw.toLowerCase().slice(0, 48) : 'global';
+      const acctRateKey = `acct:login:${acctScope}:${username}`;
+      const acctUserWideKey = `acct:login:user:${username}`;
+
+      const [acctLock1, acctLock2] = await Promise.all([
+        checkRateLimitLock(ctx.db, acctRateKey, nowMs),
+        checkRateLimitLock(ctx.db, acctUserWideKey, nowMs)
+      ]);
+      if (acctLock1.blocked || acctLock2.blocked) {
+        const waitSec = Math.max(acctLock1.retryAfterSeconds, acctLock2.retryAfterSeconds);
+        return tooManyRequestsResponse(
+          waitSec,
+          `Account temporarily locked due to repeated invalid PIN attempts. Try again in ${Math.ceil(waitSec / 60)} minute(s).`
+        );
       }
 
       const candidateRes = await ctx.db
         .prepare(
           `SELECT
              u.id, u.tenant_id, u.full_name, u.username, u.pin_hash, u.role, u.profile_image,
-             u.phone, u.email, u.position, u.is_active, u.must_change_pin, u.pin_updated_at, u.created_at,
+             u.phone, u.email, u.position, u.is_active, u.must_change_pin, u.pin_length, u.pin_updated_at, u.created_at,
              t.id AS t_id, t.name AS t_name, t.branch AS t_branch, t.district AS t_district,
              t.province AS t_province, t.phone AS t_phone, t.address AS t_address,
              t.email AS t_email, t.venue AS t_venue, t.logo AS t_logo,
@@ -1513,7 +1971,31 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       }
 
       if (verifiedMatches.length === 0) {
-        return jsonResponse({ error: 'Invalid username, church name, or current 4-digit PIN.' }, 401);
+        const [ipRes, acctRes] = await Promise.all([
+          recordRateLimitAttempt(ctx.db, ipFailKey, nowMs, {
+            maxAttempts: IP_MAX_FAILURES,
+            windowMs: RATE_LIMIT_WINDOW_MS,
+            lockoutMs: BASE_LOCKOUT_MS
+          }),
+          recordRateLimitAttempt(ctx.db, acctRateKey, nowMs, {
+            maxAttempts: ACCOUNT_MAX_FAILURES,
+            windowMs: RATE_LIMIT_WINDOW_MS,
+            lockoutMs: BASE_LOCKOUT_MS
+          }),
+          recordRateLimitAttempt(ctx.db, acctUserWideKey, nowMs, {
+            maxAttempts: ACCOUNT_MAX_FAILURES + 2,
+            windowMs: RATE_LIMIT_WINDOW_MS,
+            lockoutMs: BASE_LOCKOUT_MS
+          })
+        ]);
+        if (acctRes.locked || ipRes.locked) {
+          const waitSec = Math.max(acctRes.retryAfterSeconds, ipRes.retryAfterSeconds);
+          return tooManyRequestsResponse(
+            waitSec,
+            `Too many failed PIN attempts. Locked for ${Math.ceil(waitSec / 60)} minute(s).`
+          );
+        }
+        return jsonResponse({ error: 'Invalid username, church name, or current PIN.' }, 401);
       }
 
       if (verifiedMatches.length > 1) {
@@ -1526,16 +2008,18 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         );
       }
 
+      await Promise.all([clearRateLimit(ctx.db, acctRateKey), clearRateLimit(ctx.db, acctUserWideKey)]);
+
       const matched = verifiedMatches[0];
       const userId = String(matched.id);
       const tenantId = String(matched.t_id);
       const wasFirstLogin = Number(matched.must_change_pin) === 1;
-      const now = new Date().toISOString();
+      const now = new Date(nowMs).toISOString();
       const newHash = await hashPin(newPin);
 
       await ctx.db
-        .prepare('UPDATE users SET pin_hash = ?, must_change_pin = 0, pin_updated_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
-        .bind(newHash, now, now, userId, tenantId)
+        .prepare('UPDATE users SET pin_hash = ?, must_change_pin = 0, pin_length = ?, pin_updated_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ?')
+        .bind(newHash, newPin.length, now, now, userId, tenantId)
         .run();
 
       await ctx.db
@@ -1553,7 +2037,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       });
 
       const updatedUserRow = await ctx.db
-        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_updated_at, created_at FROM users WHERE id = ? AND tenant_id = ?')
+        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_length, pin_updated_at, created_at FROM users WHERE id = ? AND tenant_id = ?')
         .bind(userId, tenantId)
         .first<Record<string, unknown>>();
 
@@ -1579,7 +2063,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         username: String(updatedUserRow!.username),
         fullName: String(updatedUserRow!.full_name),
         role,
-        exp: Date.now() + SESSION_TTL_MS
+        exp: nowMs + SESSION_TTL_MS
       };
       const secret = await resolveSigningSecret(ctx.db, ctx.sessionSecret);
       const freshToken = await signSessionToken(claims, secret);
@@ -1603,7 +2087,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
 
       const res = await ctx.db
-        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_updated_at, created_at FROM users WHERE tenant_id = ? ORDER BY created_at ASC')
+        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_length, pin_updated_at, created_at FROM users WHERE tenant_id = ? ORDER BY created_at ASC')
         .bind(auth.claims.tenantId)
         .all<Record<string, unknown>>();
 
@@ -1625,7 +2109,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
 
       const fullName = String(body.fullName || '').trim();
       const username = validateUsername(String(body.username || ''));
-      const pin = validatePin(String(body.pin || ''));
+      const pin = validateNewPin(String(body.pin || ''));
       const role = String(body.role || 'standard') as UserRole;
 
       if (!fullName || fullName.length < 2) {
@@ -1635,7 +2119,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         return jsonResponse({ error: 'Username must be 3–32 characters (letters, numbers, dot, underscore, hyphen).' }, 400);
       }
       if (!pin) {
-        return jsonResponse({ error: 'PIN must be exactly 4 numeric digits.' }, 400);
+        return jsonResponse({ error: 'Initial login PIN must be at least 6 numeric digits (6–12 digits).' }, 400);
       }
       if (!VALID_ROLES.has(role)) {
         return jsonResponse({ error: 'Invalid role selected.' }, 400);
@@ -1653,15 +2137,15 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       }
 
       const id = crypto.randomUUID();
-      const now = new Date().toISOString();
+      const now = new Date(getNowMs()).toISOString();
       const pinHash = await hashPin(pin);
 
       await ctx.db
         .prepare(
-          `INSERT INTO users (id, tenant_id, full_name, username, pin_hash, role, is_active, must_change_pin, pin_updated_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, 1, 1, NULL, ?, ?)`
+          `INSERT INTO users (id, tenant_id, full_name, username, pin_hash, role, is_active, must_change_pin, pin_length, pin_updated_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?, NULL, ?, ?)`
         )
-        .bind(id, auth.claims.tenantId, fullName, username, pinHash, role, now, now)
+        .bind(id, auth.claims.tenantId, fullName, username, pinHash, role, pin.length, now, now)
         .run();
 
       await recordPinResetAudit(ctx.db, {
@@ -1686,6 +2170,8 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
           position: '',
           isActive: true,
           mustChangePin: true,
+          pinLength: pin.length,
+          requiresPinUpgrade: false,
           pinUpdatedAt: null,
           createdAt: now
         }
@@ -1794,8 +2280,8 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
 
       const hasPinReset = body.pin !== undefined && String(body.pin).trim() !== '';
       if (hasPinReset) {
-        const nextPin = validatePin(String(body.pin));
-        if (!nextPin) return jsonResponse({ error: 'New PIN must be exactly 4 numeric digits.' }, 400);
+        const nextPin = validateNewPin(String(body.pin));
+        if (!nextPin) return jsonResponse({ error: 'New PIN must be at least 6 numeric digits (6–12 digits).' }, 400);
         const newHash = await hashPin(nextPin);
         const resetMustChange =
           body.requirePinChange !== undefined
@@ -1808,10 +2294,10 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         await ctx.db
           .prepare(
             `UPDATE users
-             SET full_name = ?, username = ?, role = ?, is_active = ?, pin_hash = ?, must_change_pin = ?, pin_updated_at = ?, updated_at = ?
+             SET full_name = ?, username = ?, role = ?, is_active = ?, pin_hash = ?, must_change_pin = ?, pin_length = ?, pin_updated_at = ?, updated_at = ?
              WHERE id = ? AND tenant_id = ?`
           )
-          .bind(nextFullName, nextUsername, nextRole, nextActive, newHash, resetMustChange, now, now, targetId, auth.claims.tenantId)
+          .bind(nextFullName, nextUsername, nextRole, nextActive, newHash, resetMustChange, nextPin.length, now, now, targetId, auth.claims.tenantId)
           .run();
         await recordPinResetAudit(ctx.db, {
           tenantId: auth.claims.tenantId,
@@ -1844,7 +2330,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       }
 
       const updated = await ctx.db
-        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_updated_at, created_at FROM users WHERE id = ? AND tenant_id = ?')
+        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_length, pin_updated_at, created_at FROM users WHERE id = ? AND tenant_id = ?')
         .bind(targetId, auth.claims.tenantId)
         .first<Record<string, unknown>>();
 
@@ -1902,6 +2388,19 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
 
         if (!syncId || syncId.length > 128) continue;
 
+        if (!VALID_SYNC_TABLES.has(table)) {
+          rejected.push({ syncId, table: String(table), reason: 'Unsupported sync table.' });
+          continue;
+        }
+        if (op !== 'upsert' && op !== 'delete') {
+          rejected.push({ syncId, table, reason: 'Unsupported sync operation.' });
+          continue;
+        }
+        if (table === 'bible_versions' && op === 'delete' && role !== 'admin' && role !== 'secretary') {
+          rejected.push({ syncId, table, reason: 'Forbidden: Only Church Admins or Secretaries may remove shared Bible modules.' });
+          continue;
+        }
+
         const isFinanceYouthEligibilityUpdate =
           role === 'finance_secretary' &&
           table === 'members' &&
@@ -1929,6 +2428,20 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
               applied.push(syncId);
               break;
             case 'transactions':
+              if (role === 'welfare_officer') {
+                const existingTx = await ctx.db
+                  .prepare('SELECT category, event_sync_id FROM transactions WHERE tenant_id = ? AND sync_id = ?')
+                  .bind(tenantId, syncId)
+                  .first<{ category?: string; event_sync_id?: string | null }>();
+                if (existingTx && !isWelfareTransactionCategoryAllowed(existingTx.category, existingTx.event_sync_id)) {
+                  rejected.push({
+                    syncId,
+                    table,
+                    reason: 'Forbidden: Welfare Officers may only manage Welfare fund transactions (Charity, Funeral Help, Health & Injuries, or custom Welfare entries).'
+                  });
+                  break;
+                }
+              }
               await ctx.db.prepare('UPDATE transactions SET deleted_at = ?, updated_at = ? WHERE tenant_id = ? AND sync_id = ?').bind(deletedAt, updatedAt, tenantId, syncId).run();
               applied.push(syncId);
               break;
@@ -2087,6 +2600,16 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
             break;
 
           case 'transactions': {
+            const txCategory = String(payload.category || '').trim();
+            const txEventSyncId = payload.eventSyncId ? String(payload.eventSyncId) : null;
+            if (role === 'welfare_officer' && !isWelfareTransactionCategoryAllowed(txCategory, txEventSyncId)) {
+              rejected.push({
+                syncId,
+                table,
+                reason: 'Forbidden: Welfare Officers may only record or update Welfare categories (Charity for The Needy, Funeral Help, Health & Injuries, or custom Welfare categories).'
+              });
+              break;
+            }
             const sanitizedFamilySyncIds = Array.isArray(payload.familyMemberSyncIds)
               ? Array.from(new Set(
                   payload.familyMemberSyncIds
@@ -2105,9 +2628,9 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
                 syncId,
                 tenantId,
                 payload.type === 'expense' ? 'expense' : 'income',
-                String(payload.category || ''),
+                txCategory,
                 Number(payload.amount || 0),
-                payload.eventSyncId ? String(payload.eventSyncId) : null,
+                txEventSyncId,
                 payload.memberSyncId ? String(payload.memberSyncId) : null,
                 JSON.stringify(sanitizedFamilySyncIds),
                 sanitizedFamilyLabel,
@@ -2189,7 +2712,17 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
                 break;
               }
             }
-            const targetUserId = role === 'admin' ? String(payload.userId || auth.claims.userId) : auth.claims.userId;
+            const targetUserId = role === 'admin' ? String(payload.userId || auth.claims.userId).trim() : auth.claims.userId;
+            if (targetUserId !== auth.claims.userId) {
+              const targetExistsInTenant = await ctx.db
+                .prepare('SELECT id FROM users WHERE id = ? AND tenant_id = ?')
+                .bind(targetUserId, tenantId)
+                .first<{ id?: string }>();
+              if (!targetExistsInTenant) {
+                rejected.push({ syncId, table, reason: 'Target user does not belong to this workspace.' });
+                break;
+              }
+            }
             const pName = String(payload.name || '');
             const pImage = String(payload.profileImage || '');
             const pPhone = String(payload.phone || '');
@@ -2631,6 +3164,27 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         return res.results || [];
       };
 
+      const queryPersonalSettings = async () => {
+        if (auth.claims.role === 'admin') {
+          return queryTable(
+            'SELECT * FROM settings_personal WHERE tenant_id = ? AND updated_at >= ?',
+            'SELECT * FROM settings_personal WHERE tenant_id = ? AND deleted_at IS NULL'
+          );
+        }
+        if (hasSince) {
+          const res = await ctx.db
+            .prepare('SELECT * FROM settings_personal WHERE tenant_id = ? AND user_id = ? AND updated_at >= ?')
+            .bind(tenantId, auth.claims.userId, effectiveSince)
+            .all<Record<string, unknown>>();
+          return res.results || [];
+        }
+        const res = await ctx.db
+          .prepare('SELECT * FROM settings_personal WHERE tenant_id = ? AND user_id = ? AND deleted_at IS NULL')
+          .bind(tenantId, auth.claims.userId)
+          .all<Record<string, unknown>>();
+        return res.results || [];
+      };
+
       const [
         settingsRows,
         personalSettingsRows,
@@ -2650,10 +3204,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
           'SELECT * FROM settings_church WHERE tenant_id = ? AND updated_at >= ?',
           'SELECT * FROM settings_church WHERE tenant_id = ? AND deleted_at IS NULL'
         ),
-        queryTable(
-          'SELECT * FROM settings_personal WHERE tenant_id = ? AND updated_at >= ?',
-          'SELECT * FROM settings_personal WHERE tenant_id = ? AND deleted_at IS NULL'
-        ),
+        queryPersonalSettings(),
         queryTable(
           'SELECT * FROM members WHERE tenant_id = ? AND updated_at >= ?',
           'SELECT * FROM members WHERE tenant_id = ? AND deleted_at IS NULL'
@@ -2717,7 +3268,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
 
       // Reload latest dbUser after any sync push updates
       const freshDbUser = await ctx.db
-        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_updated_at, created_at FROM users WHERE id = ? AND tenant_id = ?')
+        .prepare('SELECT id, tenant_id, full_name, username, role, profile_image, phone, email, position, is_active, must_change_pin, pin_length, pin_updated_at, created_at FROM users WHERE id = ? AND tenant_id = ?')
         .bind(auth.claims.userId, tenantId)
         .first<Record<string, unknown>>();
 
@@ -3273,7 +3824,7 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
       }
     }
 
-    // 11. Tenant Data Wipe (Admin Only)
+    // 11. Tenant Data Wipe (Admin Only + Fresh PIN Confirmation + Rate-Limited)
     if (path === '/api/tenant/wipe' && method === 'POST') {
       const auth = await authenticateRequest(request, ctx);
       if (!auth) return jsonResponse({ error: 'Unauthorized' }, 401);
@@ -3281,7 +3832,59 @@ export async function handleApiRequest(request: Request, ctx: ServerRuntimeConte
         return jsonResponse({ error: 'Forbidden: Only Church Admins can wipe workspace records.' }, 403);
       }
 
-      const now = new Date().toISOString();
+      const nowMs = getNowMs();
+      const clientIp = extractClientIp(request);
+      const acctRateKey = `acct:uid:${auth.claims.tenantId}:${auth.claims.userId}`;
+      const ipFailKey = `ip:${clientIp}:auth-fail`;
+
+      const [acctLock, ipLock] = await Promise.all([
+        checkRateLimitLock(ctx.db, acctRateKey, nowMs),
+        checkRateLimitLock(ctx.db, ipFailKey, nowMs)
+      ]);
+      if (acctLock.blocked || ipLock.blocked) {
+        const waitSec = Math.max(acctLock.retryAfterSeconds, ipLock.retryAfterSeconds);
+        return tooManyRequestsResponse(
+          waitSec,
+          `Too many failed PIN attempts. Workspace wipe temporarily locked for ${Math.ceil(waitSec / 60)} minute(s).`
+        );
+      }
+
+      const body = await readJsonBody(request);
+      const pin = validateLoginOrCurrentPin(String(body?.pin || ''));
+      if (!pin) {
+        return jsonResponse({ error: 'Fresh Administrator PIN confirmation is required to wipe workspace data.' }, 400);
+      }
+
+      const adminRow = await ctx.db
+        .prepare('SELECT pin_hash FROM users WHERE id = ? AND tenant_id = ?')
+        .bind(auth.claims.userId, auth.claims.tenantId)
+        .first<{ pin_hash?: string }>();
+      if (!adminRow || !(await verifyPinHash(pin, String(adminRow.pin_hash || '')))) {
+        const [acctRes, ipRes] = await Promise.all([
+          recordRateLimitAttempt(ctx.db, acctRateKey, nowMs, {
+            maxAttempts: ACCOUNT_MAX_FAILURES,
+            windowMs: RATE_LIMIT_WINDOW_MS,
+            lockoutMs: BASE_LOCKOUT_MS
+          }),
+          recordRateLimitAttempt(ctx.db, ipFailKey, nowMs, {
+            maxAttempts: IP_MAX_FAILURES,
+            windowMs: RATE_LIMIT_WINDOW_MS,
+            lockoutMs: BASE_LOCKOUT_MS
+          })
+        ]);
+        if (acctRes.locked || ipRes.locked) {
+          const waitSec = Math.max(acctRes.retryAfterSeconds, ipRes.retryAfterSeconds);
+          return tooManyRequestsResponse(
+            waitSec,
+            `Too many invalid Administrator PIN attempts. Locked for ${Math.ceil(waitSec / 60)} minute(s).`
+          );
+        }
+        return jsonResponse({ error: 'Invalid Administrator PIN confirmation.' }, 401);
+      }
+
+      await clearRateLimit(ctx.db, acctRateKey);
+
+      const now = new Date(nowMs).toISOString();
       const tenantId = auth.claims.tenantId;
       await ctx.db.prepare('UPDATE members SET deleted_at = ?, updated_at = ? WHERE tenant_id = ?').bind(now, now, tenantId).run();
       await ctx.db.prepare('UPDATE events SET deleted_at = ?, updated_at = ? WHERE tenant_id = ?').bind(now, now, tenantId).run();

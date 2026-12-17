@@ -2,10 +2,9 @@ import React, { useState, useEffect, useMemo } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db, type Member } from "@/db";
 import { Download, Plus, FileSpreadsheet, Edit2, Trash2, Share2, CheckCircle2, Search, Upload, Contact, Lock, History, Users } from "lucide-react";
-import jsPDF from "jspdf";
-import autoTable from "jspdf-autotable";
 import { Link, useSearchParams } from "react-router-dom";
 import { useAuth } from "@/lib/auth";
+import { downloadCsvWithLine1Headers, parseCsvWithHeaders } from "@/lib/csv";
 
 const isMemberAnalysisEligible = (m: Member): boolean =>
   m.group === 'Adult' || (m.group === 'Youth' && Boolean(m.contributionEligible));
@@ -163,57 +162,61 @@ export function Members() {
     const reader = new FileReader();
     reader.onload = async (evt) => {
       const text = evt.target?.result as string;
-      const lines = text.split('\n').filter(l => l.trim() !== '');
-      if (lines.length < 2) {
-        showToast("CSV file must contain a header and at least one member row.");
+      const parsed = parseCsvWithHeaders<Record<string, string>>(text);
+      const records = parsed.data || [];
+      if (records.length === 0) {
+        showToast("CSV file must contain a header row on line 1 and at least one member row.");
+        if (fileInputRef.current) fileInputRef.current.value = "";
         return;
       }
-      
-      const headers = lines[0].toLowerCase().split(',');
-      const rows = lines.slice(1);
-      
+
+      const seenEmails = new Set(membersData.map((m) => m.email?.toLowerCase()).filter(Boolean));
+      const seenPhones = new Set(membersData.map((m) => m.phone).filter(Boolean));
+
       let importedCount = 0;
-      for (const row of rows) {
-        const cols = row.split(',').map(c => c.trim().replace(/^"|"$/g, ''));
-        const memberData: any = {};
-        
-        headers.forEach((headerRaw, idx) => {
-          const header = headerRaw.trim().replace(/^"|"$/g, '');
-          const val = cols[idx] || '';
+      for (const row of records) {
+        const memberData: Partial<Member> = {};
+
+        for (const [headerRaw, rawVal] of Object.entries(row)) {
+          const header = headerRaw.trim().toLowerCase();
+          const val = String(rawVal || '').trim();
+          if (!val) continue;
           if (header.includes('name')) memberData.fullName = val;
           else if (header.includes('position') || header.includes('role')) memberData.position = val;
-          else if (header.includes('gender')) memberData.gender = val;
-          else if (header.includes('group')) memberData.group = val;
+          else if (header.includes('gender')) memberData.gender = val as Member['gender'];
+          else if (header.includes('group')) memberData.group = val as Member['group'];
           else if (header.includes('phone')) memberData.phone = val;
           else if (header.includes('email')) memberData.email = val;
           else if (header.includes('address')) memberData.address = val;
           else if (header.includes('dob')) memberData.dob = val;
-        });
-        
-        if (!memberData.fullName) continue; // skip if no name
-        
-        // Validation check for duplicates
-        if (memberData.email || memberData.phone) {
-           const existing = membersData.find(m => 
-             (m.email && memberData.email && m.email.toLowerCase() === memberData.email.toLowerCase()) ||
-             (m.phone && memberData.phone && m.phone === memberData.phone)
-           );
-           if (existing) continue; // Skip existing
         }
-        
+
+        if (!memberData.fullName) continue;
+
+        const emailLower = memberData.email?.toLowerCase();
+        if ((emailLower && seenEmails.has(emailLower)) || (memberData.phone && seenPhones.has(memberData.phone))) {
+          continue;
+        }
+
+        const normalizedGender: Member['gender'] = memberData.gender === 'Female' ? 'Female' : 'Male';
+        const normalizedGroup: Member['group'] =
+          memberData.group === 'Youth' || memberData.group === 'Sunday School' ? memberData.group : 'Adult';
+
         await db.members.add({
           fullName: memberData.fullName,
           position: memberData.position || 'Member',
-          gender: memberData.gender || 'Male',
-          group: memberData.group || 'Adult',
+          gender: normalizedGender,
+          group: normalizedGroup,
           phone: memberData.phone || '',
           email: memberData.email || '',
           address: memberData.address || '',
           dob: memberData.dob || ''
         });
+        if (emailLower) seenEmails.add(emailLower);
+        if (memberData.phone) seenPhones.add(memberData.phone);
         importedCount++;
       }
-      
+
       showToast(`Successfully imported ${importedCount} member(s).`);
       if (fileInputRef.current) fileInputRef.current.value = "";
     };
@@ -434,7 +437,11 @@ export function Members() {
     return { amount, includesFamily };
   };
 
-  const generatePDF = () => {
+  const generatePDF = async () => {
+    const [{ default: jsPDF }, { default: autoTable }] = await Promise.all([
+      import("jspdf"),
+      import("jspdf-autotable")
+    ]);
     const doc = new jsPDF();
     let textStartX = 14;
     
@@ -473,7 +480,7 @@ export function Members() {
         m.phone || m.email || 'N/A'
       ]),
       theme: 'grid',
-      headStyles: { fillColor: [15, 23, 42] }, // Slate midnight color
+      headStyles: { fillColor: [15, 23, 42] },
       styles: { fontSize: 9 }
     });
 
@@ -481,46 +488,26 @@ export function Members() {
   };
 
   const generateCSV = () => {
-    let csvContent = "";
-    
-    if (churchSettings) {
-      csvContent += `"${churchSettings.name.toUpperCase()}"\n`;
-      csvContent += `"${churchSettings.branch || 'Main Branch'} • ${churchSettings.district || 'District'} • ${churchSettings.province || 'Province'}"\n`;
-      if (churchSettings.logo) {
-        csvContent += `"Church Logo Base64 Data","${churchSettings.logo}"\n`;
-      }
-      csvContent += "\n";
-    } else {
-      csvContent += "Members Register\n\n";
-    }
-    
-    csvContent += "Full Name,Position,Gender,Group,Address,Phone,Email\n";
-    
-    members.forEach(m => {
-      const row = [
-        `"${m.fullName.replace(/"/g, '""')}"`,
-        `"${(m.position || 'Member').replace(/"/g, '""')}"`,
-        `"${m.gender}"`,
-        `"${m.group}"`,
-        `"${(m.address || '').replace(/"/g, '""')}"`,
-        `"${(m.phone || '').replace(/"/g, '""')}"`,
-        `"${(m.email || '').replace(/"/g, '""')}"`
-      ];
-      csvContent += row.join(",") + "\n";
-    });
-    
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.setAttribute("href", url);
-    link.setAttribute("download", "Members_Register.csv");
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    const headers = ['Full Name', 'Position', 'Gender', 'Group', 'Address', 'Phone', 'Email', 'DOB'];
+    const rows = members.map((m) => [
+      m.fullName,
+      m.position || 'Member',
+      m.gender,
+      m.group,
+      m.address || '',
+      m.phone || '',
+      m.email || '',
+      m.dob || ''
+    ]);
+    downloadCsvWithLine1Headers('Members_Register.csv', headers, rows);
   };
 
   // --- MEMBER CONTRIBUTION FRAMEWORK EXPORTS ---
-  const generateAnalysisPDF = () => {
+  const generateAnalysisPDF = async () => {
+    const [{ default: jsPDF }, { default: autoTable }] = await Promise.all([
+      import("jspdf"),
+      import("jspdf-autotable")
+    ]);
     const doc = new jsPDF({
       orientation: analysisColumns.length > 3 ? 'landscape' : 'portrait'
     });
@@ -548,10 +535,8 @@ export function Members() {
     doc.setFontSize(14);
     doc.text("Financial Contribution matrix", 14, 45);
 
-    // Build headers
     const headers = ['Member Name', 'Group / Role', ...analysisColumns.map(col => col.name), 'Total Given'];
     
-    // Build body (Adults + authorized Youth contributors only)
     const body: string[][] = eligibleAnalysisMembers.map(member => {
       let totalMemGiven = 0;
       const colContributions = analysisColumns.map(col => {
@@ -573,7 +558,7 @@ export function Members() {
       head: [headers],
       body: body,
       theme: 'grid',
-      headStyles: { fillColor: [24, 24, 27] }, // Dark style
+      headStyles: { fillColor: [24, 24, 27] },
       styles: { fontSize: 8 }
     });
 
@@ -581,49 +566,26 @@ export function Members() {
   };
 
   const generateAnalysisCSV = () => {
-    let csvContent = "";
-    
-    if (churchSettings) {
-      csvContent += `"${churchSettings.name.toUpperCase()}"\n`;
-      csvContent += `"${churchSettings.branch || 'Main Branch'} • ${churchSettings.district || 'District'} • ${churchSettings.province || 'Province'}"\n`;
-      if (churchSettings.logo) {
-        csvContent += `"Church Logo Base64 Data","${churchSettings.logo}"\n`;
-      }
-      csvContent += "\n";
-    } else {
-      csvContent += "Member Contribution Analysis Ledger\n\n";
-    }
-    
-    // Headers list
     const headers = ['Member Name', 'Group', 'Position/Role', ...analysisColumns.map(col => col.name), 'Total Given'];
-    csvContent += headers.map(h => `"${h.replace(/"/g, '""')}"`).join(",") + "\n";
-    
-    eligibleAnalysisMembers.forEach(member => {
+    const rows = eligibleAnalysisMembers.map(member => {
       let totalMemGiven = 0;
-      const values = [
+      const values: Array<string | number> = [
         member.fullName,
         member.group,
         member.position || 'Member'
       ];
-      
+
       analysisColumns.forEach(col => {
         const { amount: amt } = getMemberColContribution(member.id, col);
         totalMemGiven += amt;
         values.push(amt > 0 ? amt.toFixed(2) : "0");
       });
-      
+
       values.push(totalMemGiven.toFixed(2));
-      csvContent += values.map(v => `"${v.replace(/"/g, '""')}"`).join(",") + "\n";
+      return values;
     });
-    
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.setAttribute("href", url);
-    link.setAttribute("download", "Member_Contribution_Analysis.csv");
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+
+    downloadCsvWithLine1Headers('Member_Contribution_Analysis.csv', headers, rows);
   };
 
   return (

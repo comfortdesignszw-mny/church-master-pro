@@ -17,7 +17,9 @@ export function Settings() {
     permissions,
     isLocalSandbox,
     getAuthToken,
+    getPendingUnsyncedCount,
     changeMyPin,
+    purgeDeviceAndLogout,
     updateActiveUserProfile,
     updateActiveTenantProfile,
     syncNow
@@ -61,7 +63,11 @@ export function Settings() {
 
   // Data Actions
   const [showWipeModal, setShowWipeModal] = useState(false);
+  const [wipePin, setWipePin] = useState("");
   const [isWiping, setIsWiping] = useState(false);
+  const [showPurgeModal, setShowPurgeModal] = useState(false);
+  const [purgeUnsyncedCount, setPurgeUnsyncedCount] = useState(0);
+  const [isPurging, setIsPurging] = useState(false);
   const [restoreError, setRestoreError] = useState("");
   const [restoreSuccess, setRestoreSuccess] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -450,6 +456,10 @@ export function Settings() {
   // --- Wipe Database Handler ---
   const handleExecuteWipe = async () => {
     if (!permissions.canWipeDatabase || isWiping) return;
+    if (!isLocalSandbox && !/^\d{4,12}$/.test(wipePin.trim())) {
+      showNotice('error', 'Enter your Admin secret PIN to confirm workspace wipe.');
+      return;
+    }
     setIsWiping(true);
     try {
       if (!isLocalSandbox) {
@@ -466,7 +476,8 @@ export function Settings() {
             'Content-Type': 'application/json',
             'X-Requested-With': 'XMLHttpRequest',
             ...(token ? { Authorization: `Bearer ${token}` } : {})
-          }
+          },
+          body: JSON.stringify({ pin: wipePin.trim() })
         });
         if (!res.ok) {
           const raw = await res.text().catch(() => '');
@@ -521,6 +532,7 @@ export function Settings() {
         setApplyingRemoteSync(false);
       }
 
+      setWipePin("");
       setShowWipeModal(false);
       showNotice('success', 'Workspace wipe completed across local storage and Cloudflare D1.');
       setTimeout(() => {
@@ -545,29 +557,95 @@ export function Settings() {
 
             <h3 className="text-lg md:text-xl font-bold font-display text-rose-500 uppercase tracking-widest leading-tight">CRITICAL DATABASE SWEEP</h3>
 
-            <p className="text-xs md:text-sm text-slate-100 font-semibold mt-4 md:mt-6 leading-relaxed bg-rose-950/20 p-3 md:p-4 border border-rose-900/40 rounded-xl">
+            <p className="text-xs md:text-sm text-slate-100 font-semibold mt-4 leading-relaxed bg-rose-950/20 p-3 md:p-4 border border-rose-900/40 rounded-xl">
               "Are you sure you want to wipe all Church Data, History and Transactions for {tenant?.name}? This action is not reversible."
             </p>
 
-            <p className="text-[10px] md:text-xs text-slate-400 mt-4 md:mt-6 leading-relaxed">
+            <p className="text-[10px] md:text-xs text-slate-400 mt-4 leading-relaxed">
               This clears all members, events, ledger records, and study notes inside workspace <span className="font-mono text-rose-300">{tenant?.id}</span> while preserving user login accounts.
             </p>
 
-            <div className="flex flex-col gap-2.5 md:gap-3 mt-6 md:mt-8">
+            {!isLocalSandbox && (
+              <div className="mt-4 text-left">
+                <label className="block text-[10px] font-bold text-slate-300 uppercase tracking-wider mb-1.5">
+                  Confirm Admin PIN to Authorize Wipe *
+                </label>
+                <input
+                  required
+                  type="password"
+                  inputMode="numeric"
+                  minLength={4}
+                  maxLength={12}
+                  value={wipePin}
+                  onChange={(e) => setWipePin(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                  placeholder="Enter Admin PIN"
+                  className="w-full bg-midnight-950 border border-rose-500/40 rounded-lg px-3 py-2 text-center text-sm font-black tracking-[0.3em] text-rose-300 focus:outline-none focus:ring-1 focus:ring-rose-500"
+                />
+              </div>
+            )}
+
+            <div className="flex flex-col gap-2.5 md:gap-3 mt-6">
               <button
                 onClick={handleExecuteWipe}
-                disabled={isWiping}
+                disabled={isWiping || (!isLocalSandbox && wipePin.length < 4)}
                 className="w-full bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold py-2.5 md:py-3 px-4 rounded-lg text-xs md:text-sm tracking-wide transition uppercase shadow-[0_0_15px_rgba(225,29,72,0.3)] flex items-center justify-center gap-2"
               >
                 {isWiping && <RefreshCw className="w-4 h-4 animate-spin" />}
                 {isWiping ? "Wiping Workspace..." : "Wipe Church Data"}
               </button>
               <button
-                onClick={() => setShowWipeModal(false)}
+                onClick={() => {
+                  setWipePin("");
+                  setShowWipeModal(false);
+                }}
                 disabled={isWiping}
                 className="w-full bg-midnight-900 hover:bg-midnight-800 text-slate-300 font-medium py-2.5 md:py-3 px-4 rounded-lg text-xs md:text-sm border border-midnight-800 transition uppercase"
               >
                 Cancel Process
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showPurgeModal && (
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-md z-50 flex items-center justify-center p-4">
+          <div className="bg-zinc-950 border border-rose-500/40 rounded-2xl max-w-md w-full p-6 shadow-2xl space-y-4">
+            <h3 className="text-base font-bold text-white">Log out and remove data from this device</h3>
+            {purgeUnsyncedCount > 0 ? (
+              <div className="p-3 rounded-xl bg-amber-950/40 border border-amber-500/30 text-xs text-amber-200 leading-relaxed">
+                Warning: You have <strong>{purgeUnsyncedCount}</strong> unsynced local change(s) queued for Cloudflare D1. Removing data from this device will erase those unsynced changes locally.
+              </div>
+            ) : (
+              <p className="text-xs text-slate-300 leading-relaxed">
+                This will sign you out, delete the local IndexedDB database for <strong className="text-white">{tenant?.name}</strong>, remove offline PIN verifier entries, and clear related cached keys from this browser. Cloud records remain safe on the server.
+              </p>
+            )}
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={isPurging}
+                onClick={() => setShowPurgeModal(false)}
+                className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-midnight-900 border border-midnight-800 text-slate-300 hover:text-white transition cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isPurging}
+                onClick={async () => {
+                  setIsPurging(true);
+                  try {
+                    await purgeDeviceAndLogout();
+                    setShowPurgeModal(false);
+                  } finally {
+                    setIsPurging(false);
+                  }
+                }}
+                className="px-4 py-2 rounded-lg text-xs font-bold bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white transition cursor-pointer flex items-center gap-1.5"
+              >
+                {isPurging && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                <span>Confirm &amp; Remove Data</span>
               </button>
             </div>
           </div>
@@ -783,8 +861,12 @@ export function Settings() {
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
-                    if (!/^\d{4}$/.test(newPinInput)) {
-                      showNotice('error', 'New PIN must be exactly 4 numeric digits.');
+                    if (!/^\d{4,12}$/.test(currentPinInput)) {
+                      showNotice('error', 'Please enter your current secret PIN.');
+                      return;
+                    }
+                    if (!/^\d{6,12}$/.test(newPinInput)) {
+                      showNotice('error', 'New PIN must be 6 to 12 numeric digits.');
                       return;
                     }
                     if (newPinInput !== confirmNewPinInput) {
@@ -805,7 +887,7 @@ export function Settings() {
                       setCurrentPinInput('');
                       setNewPinInput('');
                       setConfirmNewPinInput('');
-                      showNotice('success', 'Your personal 4-digit PIN has been updated securely!');
+                      showNotice('success', 'Your personal 6+ digit PIN has been updated securely!');
                     } finally {
                       setChangingPin(false);
                     }
@@ -813,7 +895,7 @@ export function Settings() {
                   className="bg-midnight-950 border border-midnight-800 rounded-xl p-4 space-y-3"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <h4 className="text-xs font-bold text-slate-200 uppercase tracking-wider">Change My 4-Digit PIN</h4>
+                    <h4 className="text-xs font-bold text-slate-200 uppercase tracking-wider">Change My Secret PIN (6+ Digits)</h4>
                     <span className="text-[10px] text-slate-500">Synced with cloud account</span>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -823,24 +905,26 @@ export function Settings() {
                         required
                         type="password"
                         inputMode="numeric"
-                        maxLength={4}
+                        minLength={4}
+                        maxLength={12}
                         value={currentPinInput}
-                        onChange={(e) => setCurrentPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                        placeholder="••••"
-                        className="w-full bg-midnight-900 border border-midnight-700 rounded-md px-3 py-2 text-xs text-center font-black tracking-[0.4em] text-slate-200 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                        onChange={(e) => setCurrentPinInput(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                        placeholder="••••••"
+                        className="w-full bg-midnight-900 border border-midnight-700 rounded-md px-3 py-2 text-xs text-center font-black tracking-[0.3em] text-slate-200 focus:outline-none focus:ring-1 focus:ring-gold-500"
                       />
                     </div>
                     <div>
-                      <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">New Secret PIN *</label>
+                      <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">New 6+ Digit PIN *</label>
                       <input
                         required
                         type="password"
                         inputMode="numeric"
-                        maxLength={4}
+                        minLength={6}
+                        maxLength={12}
                         value={newPinInput}
-                        onChange={(e) => setNewPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                        placeholder="••••"
-                        className="w-full bg-midnight-900 border border-midnight-700 rounded-md px-3 py-2 text-xs text-center font-black tracking-[0.4em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                        onChange={(e) => setNewPinInput(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                        placeholder="••••••"
+                        className="w-full bg-midnight-900 border border-midnight-700 rounded-md px-3 py-2 text-xs text-center font-black tracking-[0.3em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
                       />
                     </div>
                     <div>
@@ -849,11 +933,12 @@ export function Settings() {
                         required
                         type="password"
                         inputMode="numeric"
-                        maxLength={4}
+                        minLength={6}
+                        maxLength={12}
                         value={confirmNewPinInput}
-                        onChange={(e) => setConfirmNewPinInput(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                        placeholder="••••"
-                        className="w-full bg-midnight-900 border border-midnight-700 rounded-md px-3 py-2 text-xs text-center font-black tracking-[0.4em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                        onChange={(e) => setConfirmNewPinInput(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                        placeholder="••••••"
+                        className="w-full bg-midnight-900 border border-midnight-700 rounded-md px-3 py-2 text-xs text-center font-black tracking-[0.3em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
                       />
                     </div>
                   </div>
@@ -868,6 +953,26 @@ export function Settings() {
                   </div>
                 </form>
               )}
+
+              <div className="bg-midnight-950 border border-rose-500/20 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-0.5 text-xs">
+                  <p className="font-bold text-slate-200">Device Offline Cache &amp; Security</p>
+                  <p className="text-[11px] text-slate-400">
+                    Sign out and wipe this church&apos;s IndexedDB store, cached offline accounts, and browser storage from this device.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const count = await getPendingUnsyncedCount();
+                    setPurgeUnsyncedCount(count);
+                    setShowPurgeModal(true);
+                  }}
+                  className="px-3.5 py-2 rounded-lg bg-rose-950/50 hover:bg-rose-900/70 border border-rose-500/35 text-rose-300 font-bold text-xs transition cursor-pointer shrink-0"
+                >
+                  Log out and remove data from this device
+                </button>
+              </div>
             </div>
           </div>
 

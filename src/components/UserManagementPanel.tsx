@@ -70,10 +70,10 @@ function roleBadgeStyle(role: UserRole): string {
   }
 }
 
-function generateFourDigitPin(): string {
+function generateSixDigitPin(): string {
   const bytes = new Uint32Array(1);
   crypto.getRandomValues(bytes);
-  return String(bytes[0] % 10000).padStart(4, '0');
+  return String(bytes[0] % 1000000).padStart(6, '0');
 }
 
 async function parseJsonSafely(res: Response): Promise<{ data: Record<string, any> | null; isJson: boolean }> {
@@ -232,7 +232,7 @@ export function UserManagementPanel() {
       tenant?.name ? `Church: ${tenant.name}` : '',
       `Name: ${recentCredentialBanner.fullName}`,
       `Username: ${recentCredentialBanner.username}`,
-      recentCredentialBanner.pin ? `Temporary 4-Digit PIN: ${recentCredentialBanner.pin}` : ''
+      recentCredentialBanner.pin ? `Temporary 6-Digit PIN: ${recentCredentialBanner.pin}` : ''
     ].filter(Boolean);
     try {
       await navigator.clipboard.writeText(lines.join('\n'));
@@ -246,8 +246,8 @@ export function UserManagementPanel() {
   const handleReconnectSession = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
-    if (!/^\d{4}$/.test(reconnectPin)) {
-      setFeedback({ text: 'Please enter your valid 4-digit PIN to reconnect your server session.', type: 'error' });
+    if (!/^\d{4,12}$/.test(reconnectPin)) {
+      setFeedback({ text: 'Please enter your valid secret PIN to reconnect your server session.', type: 'error' });
       return;
     }
     setReconnecting(true);
@@ -287,8 +287,8 @@ export function UserManagementPanel() {
       setFeedback({ text: 'Username must be 3–32 characters (letters, numbers, dot, underscore, or hyphen).', type: 'error' });
       return;
     }
-    if (!/^\d{4}$/.test(cleanPin)) {
-      setFeedback({ text: 'Initial login PIN must be exactly 4 numeric digits.', type: 'error' });
+    if (!/^\d{6,12}$/.test(cleanPin)) {
+      setFeedback({ text: 'Initial login PIN must be 6 to 12 numeric digits.', type: 'error' });
       return;
     }
 
@@ -310,7 +310,7 @@ export function UserManagementPanel() {
       if (res.status === 401) {
         markServerReauthNeeded(true);
         setFeedback({
-          text: 'Your server session needs PIN verification before creating accounts. Enter your 4-digit PIN above to reconnect.',
+          text: 'Your server session needs PIN verification before creating accounts. Enter your PIN above to reconnect.',
           type: 'error'
         });
         return;
@@ -409,8 +409,8 @@ export function UserManagementPanel() {
     }
 
     if (includePinReset) {
-      if (!/^\d{4}$/.test(editPin)) {
-        setEditError('New PIN must be exactly 4 numeric digits.');
+      if (!/^\d{6,12}$/.test(editPin)) {
+        setEditError('New PIN must be 6 to 12 numeric digits.');
         return;
       }
       if (editPin !== editConfirmPin) {
@@ -439,7 +439,7 @@ export function UserManagementPanel() {
       if (res.status === 401) {
         markServerReauthNeeded(true);
         closeEditModal();
-        setFeedback({ text: 'Server session expired. Re-enter your 4-digit PIN above to save user updates.', type: 'error' });
+        setFeedback({ text: 'Server session expired. Re-enter your PIN above to save user updates.', type: 'error' });
         return;
       }
       if (!res.ok) {
@@ -483,7 +483,7 @@ export function UserManagementPanel() {
         if (updatedUser.fullName !== editingUser.fullName) changesSummary.push('name');
         if (updatedUser.username !== editingUser.username) changesSummary.push('username');
         if (updatedUser.role !== editingUser.role) changesSummary.push('role');
-        if (includePinReset) changesSummary.push('4-digit PIN');
+        if (includePinReset) changesSummary.push('secret PIN');
 
         setFeedback({
           text: `Updated ${updatedUser.fullName} (@${updatedUser.username})${
@@ -703,7 +703,7 @@ export function UserManagementPanel() {
                 <div className="text-xs text-amber-200 space-y-0.5">
                   <p className="font-bold text-amber-300">Server Session Verification Needed</p>
                   <p className="text-[11px] text-amber-200/80">
-                    Re-enter your 4-digit PIN for <span className="font-mono font-bold">@{user?.username}</span> to authorize account updates &amp; cloud sync.
+                    Re-enter your PIN for <span className="font-mono font-bold">@{user?.username}</span> to authorize account updates &amp; cloud sync.
                   </p>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
@@ -711,11 +711,12 @@ export function UserManagementPanel() {
                     required
                     type="password"
                     inputMode="numeric"
-                    maxLength={4}
+                    minLength={4}
+                    maxLength={12}
                     value={reconnectPin}
-                    onChange={(e) => setReconnectPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                    placeholder="••••"
-                    className="w-20 bg-midnight-950 border border-amber-500/40 rounded-lg px-2 py-1.5 text-xs text-center font-black tracking-[0.35em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                    onChange={(e) => setReconnectPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                    placeholder="••••••"
+                    className="w-28 bg-midnight-950 border border-amber-500/40 rounded-lg px-2 py-1.5 text-xs text-center font-black tracking-[0.25em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
                   />
                   <button
                     type="submit"
@@ -845,24 +846,25 @@ export function UserManagementPanel() {
                   </div>
                   <div>
                     <label className="block text-[11px] font-semibold text-slate-300 mb-1">
-                      Initial 4-Digit Login PIN *
+                      Initial 6+ Digit Login PIN *
                     </label>
                     <div className="flex items-center gap-2">
                       <input
                         required
                         type="password"
                         inputMode="numeric"
-                        maxLength={4}
+                        minLength={6}
+                        maxLength={12}
                         value={pin}
-                        onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                        placeholder="••••"
-                        className="w-full bg-midnight-900 border border-midnight-700 rounded-md px-3 py-2 text-sm text-center font-black tracking-[0.4em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                        onChange={(e) => setPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                        placeholder="••••••"
+                        className="w-full bg-midnight-900 border border-midnight-700 rounded-md px-3 py-2 text-sm text-center font-black tracking-[0.35em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
                       />
                       <button
                         type="button"
-                        onClick={() => setPin(generateFourDigitPin())}
+                        onClick={() => setPin(generateSixDigitPin())}
                         className="px-2.5 py-2 bg-midnight-900 border border-midnight-700 hover:border-gold-500/40 rounded-md text-xs text-slate-300 hover:text-gold-400 transition cursor-pointer whitespace-nowrap shrink-0 inline-flex items-center gap-1"
-                        title="Generate random 4-digit PIN"
+                        title="Generate random 6-digit PIN"
                       >
                         <Wand2 className="w-3.5 h-3.5" />
                         <span>Auto</span>
@@ -877,7 +879,7 @@ export function UserManagementPanel() {
                   </p>
                   <p className="text-[11px] text-gold-400/90">
                     The user can sign in with their <strong className="text-gold-300">Username</strong> and this{' '}
-                    <strong className="text-gold-300">4-digit PIN</strong> (or Church Name <span className="font-semibold">{tenant?.name}</span>), then set their own secret PIN.
+                    <strong className="text-gold-300">6-digit PIN</strong> (or Church Name <span className="font-semibold">{tenant?.name}</span>), then set their own secret PIN.
                   </p>
                 </div>
 
@@ -1142,13 +1144,13 @@ export function UserManagementPanel() {
                       }}
                       className="w-4 h-4 rounded border-midnight-700 bg-midnight-950 text-gold-500 focus:ring-gold-500"
                     />
-                    <span>Reset 4-Digit Login PIN</span>
+                    <span>Reset Login PIN (6+ Digits)</span>
                   </label>
                   {includePinReset && (
                     <button
                       type="button"
                       onClick={() => {
-                        const generated = generateFourDigitPin();
+                        const generated = generateSixDigitPin();
                         setEditPin(generated);
                         setEditConfirmPin(generated);
                         setShowEditPin(true);
@@ -1156,7 +1158,7 @@ export function UserManagementPanel() {
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-midnight-950 border border-midnight-700 hover:border-gold-500/40 text-[11px] font-semibold text-gold-400 transition cursor-pointer whitespace-nowrap shrink-0"
                     >
                       <Wand2 className="w-3 h-3" />
-                      <span>Generate PIN</span>
+                      <span>Generate 6-Digit PIN</span>
                     </button>
                   )}
                 </div>
@@ -1166,18 +1168,19 @@ export function UserManagementPanel() {
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                       <div>
                         <label className="block text-[11px] font-semibold text-slate-300 mb-1">
-                          New 4-Digit PIN *
+                          New 6+ Digit PIN *
                         </label>
                         <div className="relative">
                           <input
                             required
                             type={showEditPin ? 'text' : 'password'}
                             inputMode="numeric"
-                            maxLength={4}
+                            minLength={6}
+                            maxLength={12}
                             value={editPin}
-                            onChange={(e) => setEditPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                            placeholder="••••"
-                            className="w-full bg-midnight-950 border border-midnight-700 rounded-lg pl-3 pr-9 py-2 text-sm text-center font-black tracking-[0.45em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500 tabular-nums"
+                            onChange={(e) => setEditPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                            placeholder="••••••"
+                            className="w-full bg-midnight-950 border border-midnight-700 rounded-lg pl-3 pr-9 py-2 text-sm text-center font-black tracking-[0.35em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500 tabular-nums"
                           />
                           <button
                             type="button"
@@ -1191,17 +1194,18 @@ export function UserManagementPanel() {
                       </div>
                       <div>
                         <label className="block text-[11px] font-semibold text-slate-300 mb-1">
-                          Confirm 4-Digit PIN *
+                          Confirm New PIN *
                         </label>
                         <input
                           required
                           type={showEditPin ? 'text' : 'password'}
                           inputMode="numeric"
-                          maxLength={4}
+                          minLength={6}
+                          maxLength={12}
                           value={editConfirmPin}
-                          onChange={(e) => setEditConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                          placeholder="••••"
-                          className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2 text-sm text-center font-black tracking-[0.45em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500 tabular-nums"
+                          onChange={(e) => setEditConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                          placeholder="••••••"
+                          className="w-full bg-midnight-950 border border-midnight-700 rounded-lg px-3 py-2 text-sm text-center font-black tracking-[0.35em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500 tabular-nums"
                         />
                       </div>
                     </div>

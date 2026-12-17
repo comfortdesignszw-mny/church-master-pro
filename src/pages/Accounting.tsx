@@ -1,13 +1,14 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, Suspense } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db, type Member, type Transaction } from "@/db";
 import { ArrowDownRight, ArrowUpRight, Plus, Wallet, Download, FileSpreadsheet, Lock, Users, Calendar, Filter, Building2, History, Search, Check } from "lucide-react";
 import { format } from "date-fns";
-import jsPDF from "jspdf";
-import autoTable from "jspdf-autotable";
+import type jsPDF from "jspdf";
 import { useSearchParams } from "react-router-dom";
-import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from 'recharts';
 import { useAuth } from "@/lib/auth";
+import { downloadCsvWithLine1Headers } from "@/lib/csv";
+
+const AccountingMonthlyChart = React.lazy(() => import("@/components/charts/AccountingMonthlyChart"));
 
 const DEFAULT_INCOME_CATEGORIES = [
   "Charity (for The Needy)",
@@ -100,7 +101,8 @@ const formatContributorLabel = (t: Transaction, allMembers: Member[]): string =>
 };
 
 export function Accounting() {
-  const { permissions, tenant } = useAuth();
+  const { user, permissions, tenant } = useAuth();
+  const isWelfareOfficer = user?.role === 'welfare_officer';
   const [searchParams, setSearchParams] = useSearchParams();
   const transactions = useLiveQuery(() => db.transactions.orderBy('date').reverse().toArray()) || [];
   const events = useLiveQuery(() => db.events.toArray()) || [];
@@ -119,15 +121,31 @@ export function Accounting() {
     logo: churchSettings?.logo || tenant?.logo || ""
   }), [churchSettings, tenant]);
 
-  const incomeCategories = useMemo(() => Array.from(new Set([
-    ...DEFAULT_INCOME_CATEGORIES,
-    ...events.map(e => `${e.name} Contribution`)
-  ])), [events]);
+  const WELFARE_CATEGORIES = useMemo(
+    () => [
+      "Charity (for The Needy)",
+      "Funeral Help (Chema)",
+      "Health and Injuries (Urwere)",
+      "Other",
+    ],
+    []
+  );
 
-  const expenseCategories = useMemo(() => Array.from(new Set([
-    ...DEFAULT_EXPENSE_CATEGORIES,
-    ...events.map(e => `${e.name} Outgoing funds`)
-  ])), [events]);
+  const incomeCategories = useMemo(
+    () =>
+      isWelfareOfficer
+        ? WELFARE_CATEGORIES
+        : Array.from(new Set([...DEFAULT_INCOME_CATEGORIES, ...events.map((e) => `${e.name} Contribution`)])),
+    [events, isWelfareOfficer, WELFARE_CATEGORIES]
+  );
+
+  const expenseCategories = useMemo(
+    () =>
+      isWelfareOfficer
+        ? WELFARE_CATEGORIES
+        : Array.from(new Set([...DEFAULT_EXPENSE_CATEGORIES, ...events.map((e) => `${e.name} Outgoing funds`)])),
+    [events, isWelfareOfficer, WELFARE_CATEGORIES]
+  );
 
   const [activeTab, setActiveTab] = useState<'income' | 'expense'>('income');
   const [showAddForm, setShowAddForm] = useState(false);
@@ -278,8 +296,12 @@ export function Accounting() {
     return nextY;
   };
 
-  const generatePDF = () => {
-    const doc = new jsPDF();
+  const generatePDF = async () => {
+    const [{ default: jsPDFCtor }, { default: autoTable }] = await Promise.all([
+      import("jspdf"),
+      import("jspdf-autotable")
+    ]);
+    const doc = new jsPDFCtor();
     const startY = drawPdfBrandingHeader(doc, "Treasury Flow Statement", `Generated ${format(new Date(), 'MMM dd, yyyy')}`);
 
     autoTable(doc, {
@@ -302,31 +324,24 @@ export function Accounting() {
   };
 
   const generateCSV = () => {
-    let csvContent = "Date,Type,Category,Contributor,Notes,Amount\n";
-    transactions.forEach(t => {
-      const memName = formatContributorLabel(t, members);
-      const row = [
-        `"${format(parseLocalDateSafe(t.date), 'yyyy-MM-dd')}"`,
-        `"${t.type}"`,
-        `"${t.category}"`,
-        `"${memName.replace(/"/g, '""')}"`,
-        `"${(t.notes || '').replace(/"/g, '""')}"`,
-        `"${t.amount}"`
-      ];
-      csvContent += row.join(",") + "\n";
-    });
-    
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "Accounting_Ledger.csv";
-    link.click();
-    URL.revokeObjectURL(url);
+    const headers = ['Date', 'Type', 'Category', 'Contributor', 'Notes', 'Amount'];
+    const rows = transactions.map((t) => [
+      format(parseLocalDateSafe(t.date), 'yyyy-MM-dd'),
+      t.type,
+      t.category,
+      formatContributorLabel(t, members),
+      t.notes || '',
+      Number(t.amount).toFixed(2),
+    ]);
+    downloadCsvWithLine1Headers('Accounting_Ledger.csv', headers, rows);
   };
 
-  const generateQuarterlyReport = (quarter: number) => {
-    const doc = new jsPDF();
+  const generateQuarterlyReport = async (quarter: number) => {
+    const [{ default: jsPDFCtor }, { default: autoTable }] = await Promise.all([
+      import("jspdf"),
+      import("jspdf-autotable")
+    ]);
+    const doc = new jsPDFCtor();
     const quarterNames = ["Q1 (Jan - Mar)", "Q2 (Apr - Jun)", "Q3 (Jul - Sep)", "Q4 (Oct - Dec)"];
     const qName = quarterNames[quarter - 1];
     const yStart = drawPdfBrandingHeader(doc, `${reportYear} ${qName} Financial Report`);
@@ -362,8 +377,12 @@ export function Accounting() {
     doc.save(`${reportYear}_Q${quarter}_Financial_Report.pdf`);
   };
 
-  const generateMonthlyReport = (monthIndex: number) => {
-    const doc = new jsPDF();
+  const generateMonthlyReport = async (monthIndex: number) => {
+    const [{ default: jsPDFCtor }, { default: autoTable }] = await Promise.all([
+      import("jspdf"),
+      import("jspdf-autotable")
+    ]);
+    const doc = new jsPDFCtor();
     const mName = MONTHS_LIST[monthIndex];
     const yStart = drawPdfBrandingHeader(doc, `${reportYear} ${mName} Financial Report`);
 
@@ -397,13 +416,17 @@ export function Accounting() {
     doc.save(`${reportYear}_${mName}_Financial_Report.pdf`);
   };
 
-  const generateWeeklyReport = (startDateStr: string) => {
+  const generateWeeklyReport = async (startDateStr: string) => {
     if (!startDateStr) return;
     const start = parseLocalDateSafe(startDateStr);
     const end = new Date(start);
     end.setDate(start.getDate() + 6);
 
-    const doc = new jsPDF();
+    const [{ default: jsPDFCtor }, { default: autoTable }] = await Promise.all([
+      import("jspdf"),
+      import("jspdf-autotable")
+    ]);
+    const doc = new jsPDFCtor();
     const dateRangeStr = `${format(start, 'MMM dd, yyyy')} — ${format(end, 'MMM dd, yyyy')}`;
     const yStart = drawPdfBrandingHeader(doc, `Weekly Financial Report`, `Period: ${dateRangeStr}`);
 
@@ -646,8 +669,12 @@ export function Accounting() {
     return `Year: ${yearLabel} • Month: ${monthLabel} • Event: ${eventLabel} • Contributor: ${contribLabel}`;
   };
 
-  const generatePerUserPDF = () => {
-    const doc = new jsPDF();
+  const generatePerUserPDF = async () => {
+    const [{ default: jsPDFCtor }, { default: autoTable }] = await Promise.all([
+      import("jspdf"),
+      import("jspdf-autotable")
+    ]);
+    const doc = new jsPDFCtor();
     const filterSubtitle = getPerUserFilterSummary();
     const yStart = drawPdfBrandingHeader(
       doc,
@@ -738,64 +765,19 @@ export function Accounting() {
   };
 
   const generatePerUserCSV = () => {
-    const csvCell = (val: string | number) => `"${String(val).replace(/"/g, '""')}"`;
-    const orgDetails = [branding.branch, branding.district, branding.province].filter(Boolean).join(' • ');
-    const contactDetails = [branding.venue || branding.address, branding.phone, branding.email].filter(Boolean).join(' | ');
-
-    const lines: string[] = [
-      [csvCell('CHURCH NAME'), csvCell(branding.name)].join(','),
-      [csvCell('BRANCH / DISTRICT / PROVINCE'), csvCell(orgDetails || 'Main Branch')].join(','),
-      [csvCell('VENUE & CONTACT'), csvCell(contactDetails || 'N/A')].join(','),
-      [csvCell('REPORT'), csvCell('Per-User Contributions & Event Report')].join(','),
-      [csvCell('FILTERS APPLIED'), csvCell(getPerUserFilterSummary())].join(','),
-      [csvCell('GENERATED AT'), csvCell(format(new Date(), 'yyyy-MM-dd HH:mm'))].join(','),
-      [csvCell('TOTAL CONTRIBUTED'), csvCell(`$${perUserData.totalFilteredAmount.toFixed(2)}`)].join(','),
-      '',
-      csvCell('SECTION 1: PER-USER SUMMARY'),
-      ['Contributor', 'Role / Group', 'Years', 'Events & Categories Supported', 'Entries', 'Total Contributed ($)'].map(csvCell).join(','),
-      ...perUserData.userSummary.map(u => [
-        u.userName,
-        u.userRole,
-        u.yearsList.join('; '),
-        u.eventsList.join('; '),
-        u.entryCount,
-        u.totalAmount.toFixed(2)
-      ].map(csvCell).join(',')),
-      '',
-      csvCell('SECTION 2: PER-USER / MONTH / EVENT / YEAR BREAKDOWN'),
-      ['Year', 'Month', 'Contributor', 'Role / Group', 'Event / Category', 'Entries', 'Subtotal ($)'].map(csvCell).join(','),
-      ...perUserData.breakdown.map(b => [
-        b.year,
-        b.monthName,
-        b.userName,
-        b.userRole,
-        b.eventOrCategory,
-        b.entries,
-        b.subtotal.toFixed(2)
-      ].map(csvCell).join(',')),
-      '',
-      csvCell('SECTION 3: DETAILED CONTRIBUTION ENTRIES'),
-      ['Date', 'Year', 'Month', 'Contributor', 'Role / Group', 'Event / Category', 'Notes', 'Amount ($)'].map(csvCell).join(','),
-      ...perUserData.filtered.map(r => [
-        r.date,
-        r.year,
-        r.monthName,
-        r.userName,
-        r.userRole,
-        r.eventOrCategory,
-        r.notes,
-        r.amount.toFixed(2)
-      ].map(csvCell).join(','))
-    ];
-
-    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
+    const headers = ['Date', 'Year', 'Month', 'Contributor', 'Role / Group', 'Event / Category', 'Notes', 'Amount ($)'];
+    const rows = perUserData.filtered.map(r => [
+      r.date,
+      r.year,
+      r.monthName,
+      r.userName,
+      r.userRole,
+      r.eventOrCategory,
+      r.notes || '',
+      r.amount.toFixed(2)
+    ]);
     const fileSuffix = `${perUserYear === 'all' ? 'AllYears' : perUserYear}_${perUserMonth === 'all' ? 'AllMonths' : MONTHS_LIST[Number(perUserMonth)]}`;
-    link.download = `Per_User_Contributions_${fileSuffix}.csv`;
-    link.click();
-    URL.revokeObjectURL(url);
+    downloadCsvWithLine1Headers(`Per_User_Contributions_${fileSuffix}.csv`, headers, rows);
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -821,6 +803,10 @@ export function Accounting() {
           finalFamilyMemberIds = validAdultIds;
           finalFamilyLabel = familyLabel.trim();
         } else if (memberOption === 'new') {
+          if (!permissions.canWriteMembers) {
+            setFormError('Your role does not have permission to register new members.');
+            return;
+          }
           if (!newMemberName.trim()) {
             setFormError('Please provide a valid new member name.');
             return;
@@ -1566,24 +1552,9 @@ export function Accounting() {
 
       <div className="bg-midnight-900 border border-midnight-800 rounded-xl p-4 md:p-6 neon-glow">
         <h3 className="text-base md:text-lg font-bold text-slate-200 mb-4">Monthly Collections & Offerings</h3>
-        <div className="h-[250px] md:h-[300px] w-full">
-          <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={chartData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" vertical={false} />
-              <XAxis dataKey="month" stroke="#64748b" fontSize={12} tickLine={false} axisLine={false} />
-              <YAxis stroke="#64748b" fontSize={12} tickLine={false} axisLine={false} tickFormatter={(val) => `$${val}`} />
-              <Tooltip 
-                cursor={{ fill: '#1e293b', opacity: 0.4 }}
-                contentStyle={{ backgroundColor: '#0f172a', borderColor: '#1e293b', color: '#f8fafc', borderRadius: '8px' }}
-                itemStyle={{ color: '#f8fafc' }}
-                formatter={(value: number) => [`$${value.toLocaleString(undefined, {minimumFractionDigits: 2})}`, undefined]}
-              />
-              <Legend wrapperStyle={{ fontSize: '12px', paddingTop: '10px' }} />
-              <Bar dataKey="sundayCollections" name="Sunday Collections" fill="#fbbf24" radius={[4, 4, 0, 0]} />
-              <Bar dataKey="otherOfferings" name="Other Offerings" fill="#10b981" radius={[4, 4, 0, 0]} />
-            </BarChart>
-          </ResponsiveContainer>
-        </div>
+        <Suspense fallback={<div className="h-[250px] md:h-[300px] w-full flex items-center justify-center text-xs text-slate-500">Loading chart...</div>}>
+          <AccountingMonthlyChart data={chartData} />
+        </Suspense>
       </div>
 
       {showAddForm && permissions.canWriteAccounting && (
@@ -1637,6 +1608,16 @@ export function Accounting() {
                        <option key={cat} value={cat}>{cat}</option>
                      ))}
                    </select>
+                   {form.category === 'Other' && (
+                     <input
+                       required
+                       type="text"
+                       value={customCategoryText}
+                       onChange={e => setCustomCategoryText(e.target.value)}
+                       placeholder="Specify custom category..."
+                       className="mt-2 w-full bg-midnight-950 border border-midnight-700 rounded-md px-3 py-2 text-slate-200 focus:outline-none focus:ring-1 focus:ring-gold-500 text-xs md:text-sm"
+                     />
+                   )}
                    {activeTab === 'income' && form.category === 'Church Rent' && (
                      <p className="text-[11px] text-gold-400 font-semibold mt-1">
                        Church Rent automatically enables Per-Family grouping across Adult members.
@@ -1726,10 +1707,12 @@ export function Accounting() {
                        {members.map(m => (
                          <option key={m.id} value={String(m.id)}>{m.fullName} ({m.group} · {m.position || 'Member'})</option>
                        ))}
-                       <option value="new">Create New Member Name...</option>
+                       {permissions.canWriteMembers && (
+                         <option value="new">Create New Member Name...</option>
+                       )}
                      </select>
                    </div>
-                   {memberOption === 'new' && (
+                   {memberOption === 'new' && permissions.canWriteMembers && (
                      <div className="animate-in fade-in duration-200">
                        <label className="block text-[10px] md:text-xs font-semibold text-slate-400 mb-1.5">New Member Full Name *</label>
                        <input 

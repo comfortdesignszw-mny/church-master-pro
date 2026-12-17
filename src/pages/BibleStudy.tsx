@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useRef } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { db, setApplyingRemoteSync, type BibleVersion, type BibleInteraction, type ChurchNotice, type StudyNote } from "@/db";
-import { jsPDF } from "jspdf";
+import DOMPurify from "dompurify";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { BibleStudyGroups } from "@/components/BibleStudyGroups";
 import { useAuth } from "@/lib/auth";
@@ -196,11 +196,12 @@ export function BibleStudy() {
     }
   }, [selectedVersionId, installedVersions, selectedBook]);
 
-  // Keep editor contents in sync with active note
+  // Keep editor contents in sync with active note (sanitized with DOMPurify)
   useEffect(() => {
     if (editorRef.current && activeNote) {
-      if (editorRef.current.innerHTML !== activeNote.htmlContent) {
-        editorRef.current.innerHTML = activeNote.htmlContent;
+      const sanitizedHtml = DOMPurify.sanitize(activeNote.htmlContent || "");
+      if (editorRef.current.innerHTML !== sanitizedHtml) {
+        editorRef.current.innerHTML = sanitizedHtml;
       }
     } else if (editorRef.current) {
       editorRef.current.innerHTML = "";
@@ -557,7 +558,7 @@ export function BibleStudy() {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
-    const html = editorRef.current.innerHTML;
+    const html = DOMPurify.sanitize(editorRef.current.innerHTML);
     const txt = editorRef.current.innerText || "";
     const matches = txt.match(VERSE_LINK_REGEX) || [];
     const uniqueVerses: string[] = Array.from(new Set(matches));
@@ -904,7 +905,7 @@ export function BibleStudy() {
     </blockquote><p></p>`;
 
     if (editorRef.current) {
-      editorRef.current.innerHTML += snippet;
+      editorRef.current.innerHTML = DOMPurify.sanitize(editorRef.current.innerHTML + snippet);
       saveCurrentContent();
       triggerAlert(`Injected ${book} ${chapter}:${verse} into active note document!`, "success");
     }
@@ -950,13 +951,14 @@ export function BibleStudy() {
   };
 
   // Export active note to PDF
-  const exportNotesPDF = () => {
+  const exportNotesPDF = async () => {
     if (!activeNote || !editorRef.current) {
         triggerAlert("Please open a note with content to export", "error");
         return;
     }
     
     try {
+        const { jsPDF } = await import("jspdf");
         const doc = new jsPDF();
         doc.setFontSize(18);
         doc.text(activeNote.title || "Untitled Study Note", 14, 20);

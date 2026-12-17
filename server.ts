@@ -11,6 +11,7 @@ import {
   type D1DatabaseLike,
   type D1PreparedStatementLike
 } from './server/core.ts';
+import { buildSecurityHeaders } from './server/securityHeaders.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -147,6 +148,16 @@ function createCloudflareD1HttpAdapter(accountId: string, apiToken: string, data
 async function startServer() {
   const app = express();
   app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+
+  const securityHeaders = buildSecurityHeaders({ cspMode: process.env.CSP_MODE });
+  app.use((_req, res, next) => {
+    for (const [headerName, headerValue] of Object.entries(securityHeaders)) {
+      res.setHeader(headerName, headerValue);
+    }
+    next();
+  });
+
   app.use(express.raw({ type: '*/*', limit: '50mb' }));
 
   const cfAccountId = process.env.CLOUDFLARE_ACCOUNT_ID?.trim();
@@ -224,6 +235,9 @@ async function startServer() {
       } else if (Array.isArray(value)) {
         headers.set(key, value.join(', '));
       }
+    }
+    if (!headers.has('x-forwarded-for') && !headers.has('cf-connecting-ip') && req.ip) {
+      headers.set('x-forwarded-for', req.ip);
     }
 
     const hasBody = !['GET', 'HEAD'].includes(req.method.toUpperCase());
@@ -303,6 +317,7 @@ async function startServer() {
         db: dbAdapter,
         engine,
         sessionSecret: process.env.SESSION_SECRET,
+        cspMode: process.env.CSP_MODE,
         onTenantDataChanged: broadcastTenantChange
       });
 

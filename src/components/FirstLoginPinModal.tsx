@@ -11,22 +11,23 @@ export function FirstLoginPinModal() {
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
-  if (!user || !tenant || isLocalSandbox || !user.mustChangePin) {
+  if (!user || !tenant || isLocalSandbox || (!user.mustChangePin && !user.requiresPinUpgrade)) {
     return null;
   }
 
+  const isLegacyUpgrade = Boolean(user.requiresPinUpgrade || (user.pinLength != null && user.pinLength < 6));
   const showCurrentPinField = requireCurrentPin || needsServerReauth;
 
   const handleSaveSecretPin = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
 
-    if (showCurrentPinField && !/^\d{4}$/.test(currentPin)) {
-      setErrorMsg('Please enter your current 4-digit admin-issued PIN.');
+    if (showCurrentPinField && !/^\d{4,12}$/.test(currentPin)) {
+      setErrorMsg('Please enter your current PIN.');
       return;
     }
-    if (!/^\d{4}$/.test(newPin)) {
-      setErrorMsg('Please enter a valid 4-digit numeric PIN.');
+    if (!/^\d{6,12}$/.test(newPin)) {
+      setErrorMsg('New PIN must be 6 to 12 numeric digits.');
       return;
     }
     if (newPin !== confirmPin) {
@@ -57,6 +58,7 @@ export function FirstLoginPinModal() {
   };
 
   const handleKeepAdminPin = async () => {
+    if (isLegacyUpgrade) return;
     setErrorMsg('');
     setSubmitting(true);
     try {
@@ -86,17 +88,20 @@ export function FirstLoginPinModal() {
           </div>
           <div>
             <h3 id="first-login-pin-title" className="text-sm md:text-base font-bold text-white">
-              Set Your Personal Secret PIN
+              {isLegacyUpgrade ? 'Upgrade Your PIN to 6+ Digits' : 'Set Your Personal Secret PIN'}
             </h3>
             <p className="text-[11px] text-slate-400 mt-0.5">
-              First sign-in security check · <span className="text-gold-400 font-semibold">@{user.username}</span>
+              {isLegacyUpgrade ? 'Mandatory PIN security upgrade' : 'First sign-in security check'} ·{' '}
+              <span className="text-gold-400 font-semibold">@{user.username}</span>
             </p>
           </div>
         </div>
 
         <form onSubmit={handleSaveSecretPin} className="p-6 space-y-4">
           <p className="text-xs text-slate-300 leading-relaxed">
-            Your account was provisioned with an initial PIN. Create your own private 4-digit PIN that is saved directly to the church server, or confirm keeping the initial PIN.
+            {isLegacyUpgrade
+              ? 'Security policy now requires at least 6 numeric digits. Please choose a new 6 to 12 digit personal PIN to continue.'
+              : 'Your account was provisioned with an initial PIN. Create your own private 6 to 12 digit PIN saved directly to the church server, or confirm keeping the initial PIN.'}
           </p>
 
           {errorMsg && (
@@ -109,7 +114,7 @@ export function FirstLoginPinModal() {
           {showCurrentPinField && (
             <div>
               <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                Current / Initial 4-Digit PIN *
+                Current / Initial PIN *
               </label>
               <div className="relative">
                 <Lock className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -117,11 +122,12 @@ export function FirstLoginPinModal() {
                   required
                   type="password"
                   inputMode="numeric"
-                  maxLength={4}
+                  minLength={4}
+                  maxLength={12}
                   value={currentPin}
-                  onChange={(e) => setCurrentPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                  placeholder="••••"
-                  className="w-full bg-midnight-950 border border-midnight-700 rounded-lg pl-8 pr-3 py-2.5 text-sm text-center font-black tracking-[0.4em] text-slate-200 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                  onChange={(e) => setCurrentPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                  placeholder="••••••"
+                  className="w-full bg-midnight-950 border border-midnight-700 rounded-lg pl-8 pr-3 py-2.5 text-sm text-center font-black tracking-[0.35em] text-slate-200 focus:outline-none focus:ring-1 focus:ring-gold-500"
                 />
               </div>
             </div>
@@ -130,7 +136,7 @@ export function FirstLoginPinModal() {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
             <div>
               <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                New Secret 4-Digit PIN *
+                New Secret 6+ Digit PIN *
               </label>
               <div className="relative">
                 <Lock className="w-3.5 h-3.5 text-gold-500 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -138,11 +144,12 @@ export function FirstLoginPinModal() {
                   required
                   type="password"
                   inputMode="numeric"
-                  maxLength={4}
+                  minLength={6}
+                  maxLength={12}
                   value={newPin}
-                  onChange={(e) => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                  placeholder="••••"
-                  className="w-full bg-midnight-950 border border-midnight-700 rounded-lg pl-8 pr-3 py-2.5 text-sm text-center font-black tracking-[0.4em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                  onChange={(e) => setNewPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                  placeholder="••••••"
+                  className="w-full bg-midnight-950 border border-midnight-700 rounded-lg pl-8 pr-3 py-2.5 text-sm text-center font-black tracking-[0.35em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
                 />
               </div>
             </div>
@@ -157,11 +164,12 @@ export function FirstLoginPinModal() {
                   required
                   type="password"
                   inputMode="numeric"
-                  maxLength={4}
+                  minLength={6}
+                  maxLength={12}
                   value={confirmPin}
-                  onChange={(e) => setConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 4))}
-                  placeholder="••••"
-                  className="w-full bg-midnight-950 border border-midnight-700 rounded-lg pl-8 pr-3 py-2.5 text-sm text-center font-black tracking-[0.4em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
+                  onChange={(e) => setConfirmPin(e.target.value.replace(/\D/g, '').slice(0, 12))}
+                  placeholder="••••••"
+                  className="w-full bg-midnight-950 border border-midnight-700 rounded-lg pl-8 pr-3 py-2.5 text-sm text-center font-black tracking-[0.35em] text-gold-400 focus:outline-none focus:ring-1 focus:ring-gold-500"
                 />
               </div>
             </div>
@@ -173,10 +181,10 @@ export function FirstLoginPinModal() {
             className="w-full bg-gradient-to-r from-gold-500 to-gold-600 hover:from-gold-400 hover:to-gold-500 disabled:opacity-50 text-midnight-950 font-black py-2.5 rounded-xl text-xs uppercase tracking-wider transition shadow-lg flex items-center justify-center gap-2 cursor-pointer"
           >
             <CheckCircle2 className="w-4 h-4" />
-            <span>{submitting ? 'Saving PIN to Server...' : 'Change to My Secret PIN'}</span>
+            <span>{submitting ? 'Saving PIN to Server...' : 'Save My 6+ Digit PIN'}</span>
           </button>
 
-          {!showCurrentPinField && (
+          {!showCurrentPinField && !isLegacyUpgrade && (
             <div className="pt-3 border-t border-midnight-800 space-y-2.5">
               <button
                 type="button"
@@ -189,7 +197,7 @@ export function FirstLoginPinModal() {
               <p className="text-[10px] text-amber-400/80 flex items-start gap-1.5 leading-snug">
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                 <span>
-                  If kept, your login PIN defaults to the admin-provided PIN. You can still update it anytime in Settings.
+                  If kept, your login PIN remains the admin-provided 6+ digit PIN. You can update it anytime in Settings.
                 </span>
               </p>
             </div>
